@@ -449,7 +449,7 @@ export default function HomeScreen() {
       >
         {/* Header */}
         <View style={styles.header}>
-          <Text style={styles.appTitle}>Zen Melodies</Text>
+          <Text style={styles.appTitle}>DMJ: Healing Frequencies</Text>
           <Text style={styles.appSubtitle}>Healing Frequencies</Text>
         </View>
 
