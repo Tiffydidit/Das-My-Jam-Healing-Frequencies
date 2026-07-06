@@ -94,7 +94,7 @@ export function generatePCMSamples(
 
 let _audioCtx: AudioContext | null = null;
 
-function getAudioContext(): AudioContext {
+export function getAudioContext(): AudioContext {
   if (!_audioCtx) {
     const Ctor =
       window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -258,17 +258,13 @@ export function playMelodySequence(
     const completionTimerRef: { current: ReturnType<typeof setTimeout> | null } = { current: null };
 
     (async () => {
-      if (ctx.state === 'suspended') {
-        console.log('[ToneEngine] Awaiting AudioContext resume...');
-        await ctx.resume();
-        console.log('[ToneEngine] AudioContext resumed, state:', ctx.state);
-      }
+      ctx.resume(); // best-effort sync resume; gesture handler already resumed on web
       if (stopped) return;
 
       const schedule: { startTimeSec: number; index: number; fired: boolean }[] = [];
 
       let scheduledOffsetSec = 0;
-      const baseTime = ctx.currentTime + 0.1; // small lead-in after resume
+      const baseTime = ctx.currentTime + 0.1;
 
       for (let i = 0; i < notes.length; i++) {
         const note = notes[i];

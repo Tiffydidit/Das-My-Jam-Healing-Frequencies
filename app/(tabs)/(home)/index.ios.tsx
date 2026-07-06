@@ -18,6 +18,7 @@ import {
   prepareMelodyNotes,
   playMelodySequence,
   cleanupNoteFiles,
+  getAudioContext,
   PreparedNote,
   PlaybackController,
   MelodyNote,
@@ -323,6 +324,7 @@ export default function HomeScreen() {
   }, [playbackController, resetCountdown, songDurationMs]);
 
   const handlePlayPause = useCallback(() => {
+    if (Platform.OS === 'web') { try { getAudioContext().resume(); } catch {} }
     if (isPlaying) {
       console.log('[UI] Pause button pressed');
       handleStop();
@@ -411,6 +413,7 @@ export default function HomeScreen() {
   }, [selectedFreq, playbackController, preparedNotes, resetCountdown]);
 
   const handleGenerate = useCallback(async () => {
+    if (Platform.OS === 'web') { try { getAudioContext().resume(); } catch {} }
     const trimmedUrl = youtubeUrl.trim();
     if (!trimmedUrl) {
       setError('Please paste a YouTube URL first.');
