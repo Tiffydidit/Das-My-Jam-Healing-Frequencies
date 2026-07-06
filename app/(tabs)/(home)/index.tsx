@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
+import * as Clipboard from 'expo-clipboard';
 import {
   prepareMelodyNotes,
   playMelodySequence,
@@ -316,7 +317,7 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets();
 
   const [selectedFreq, setSelectedFreq] = useState<FrequencyOption>(FREQUENCIES[2]); // 528 Hz default
-  const [songTitle, setSongTitle] = useState('');
+  const [youtubeUrl, setYoutubeUrl] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [isPreparingAudio, setIsPreparingAudio] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -470,14 +471,32 @@ export default function HomeScreen() {
     }
   }, [selectedFreq, playbackController, preparedNotes, resetCountdown]);
 
+  const handlePasteUrl = useCallback(async () => {
+    console.log('[UI] Paste button pressed');
+    try {
+      const text = await Clipboard.getStringAsync();
+      console.log('[UI] Clipboard content retrieved', { length: text.length });
+      setYoutubeUrl(text);
+      if (error) setError(null);
+    } catch (err) {
+      console.warn('[UI] Clipboard read failed', err);
+    }
+  }, [error]);
+
   const handleGenerate = useCallback(async () => {
-    if (!songTitle.trim()) {
-      setError('Please enter a song title first.');
+    const trimmedUrl = youtubeUrl.trim();
+    if (!trimmedUrl) {
+      setError('Please paste a YouTube URL first.');
+      return;
+    }
+    const isValidYouTube = trimmedUrl.includes('youtube.com') || trimmedUrl.includes('youtu.be');
+    if (!isValidYouTube) {
+      setError('Please paste a valid YouTube URL (youtube.com or youtu.be)');
       return;
     }
 
     console.log('[UI] Generate Melody button pressed', {
-      songTitle: songTitle.trim(),
+      youtubeUrl: trimmedUrl,
       frequencyHz: selectedFreq.hz,
     });
 
@@ -503,15 +522,16 @@ export default function HomeScreen() {
 
     try {
       // Check cache first
-      const cached = await getCachedMelody(songTitle.trim(), selectedFreq.hz);
+      const cached = await getCachedMelody(trimmedUrl, selectedFreq.hz);
       let rawNotes = cached;
 
       if (cached) {
-        console.log(`[UI] Cache hit for "${songTitle.trim()}" at ${selectedFreq.hz}Hz — skipping API call`);
+        console.log(`[UI] Cache hit for "${trimmedUrl}" at ${selectedFreq.hz}Hz — skipping API call`);
         setIsGenerating(false);
+        setNowPlayingTitle(trimmedUrl);
       } else {
         console.log('[Network] POST /api/melody/generate', {
-          song_title: songTitle.trim(),
+          youtube_url: trimmedUrl,
           base_frequency_hz: selectedFreq.hz,
         });
 
@@ -519,7 +539,7 @@ export default function HomeScreen() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            song_title: songTitle.trim(),
+            youtube_url: trimmedUrl,
             base_frequency_hz: selectedFreq.hz,
           }),
         });
@@ -545,18 +565,12 @@ export default function HomeScreen() {
         setIsGenerating(false);
 
         // Save to cache
-        await setCachedMelody(songTitle.trim(), selectedFreq.hz, data.notes);
+        await setCachedMelody(trimmedUrl, selectedFreq.hz, data.notes);
 
-        setNowPlayingTitle(data.title_display || songTitle.trim());
+        setNowPlayingTitle(data.title_display || trimmedUrl);
       }
 
       if (!rawNotes) throw new Error('No melody notes available.');
-
-      if (!nowPlayingTitle && !cached) {
-        // title already set above for API path
-      } else if (cached) {
-        setNowPlayingTitle(songTitle.trim());
-      }
 
       // Enforce 71-second duration client-side
       const loopedRaw = enforceExactDuration(rawNotes);
@@ -589,6 +603,7 @@ export default function HomeScreen() {
         }
       );
       setPlaybackController(controller);
+      setYoutubeUrl('');
     } catch (err: unknown) {
       console.error('[UI] Generate melody error', err);
       setIsGenerating(false);
@@ -596,7 +611,7 @@ export default function HomeScreen() {
       const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
       setError(message);
     }
-  }, [songTitle, selectedFreq, playbackController, preparedNotes, nowPlayingTitle, resetCountdown]);
+  }, [youtubeUrl, selectedFreq, playbackController, preparedNotes, resetCountdown]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -615,6 +630,7 @@ export default function HomeScreen() {
   const hasNowPlaying = !!nowPlayingTitle && preparedNotes !== null;
   const countdownDisplay = formatCountdown(countdownSeconds);
   const freqTimerLine = `${selectedFreq.hz} Hz · ${selectedFreq.name}  ·  ${countdownDisplay}`;
+  const generateDisabled = isLoading || !youtubeUrl.trim();
 
   return (
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -683,22 +699,33 @@ export default function HomeScreen() {
           </View>
         </AnimatedPressable>
 
-        {/* Song Input */}
+        {/* YouTube URL Input */}
         <View style={styles.section}>
-          <Text style={styles.sectionLabel}>Song To Play As Healing Frequency</Text>
-          <TextInput
-            style={styles.input}
-            value={songTitle}
-            onChangeText={(text) => {
-              setSongTitle(text);
-              if (error) setError(null);
-            }}
-            placeholder="e.g. Ring My Bell by Anita Ward"
-            placeholderTextColor={C.textMuted}
-            returnKeyType="done"
-            onSubmitEditing={handleGenerate}
-            editable={!isLoading}
-          />
+          <Text style={styles.sectionLabel}>YouTube Song URL</Text>
+          <View style={styles.urlInputRow}>
+            <TextInput
+              style={styles.urlInput}
+              value={youtubeUrl}
+              onChangeText={(text) => {
+                setYoutubeUrl(text);
+                if (error) setError(null);
+              }}
+              placeholder="Paste YouTube URL — e.g. youtube.com/watch?v=..."
+              placeholderTextColor={C.textMuted}
+              keyboardType="url"
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="done"
+              onSubmitEditing={handleGenerate}
+              editable={!isLoading}
+            />
+            <Pressable onPress={handlePasteUrl} style={styles.pasteBtn} disabled={isLoading}>
+              <Text style={styles.pasteBtnText}>Paste</Text>
+            </Pressable>
+          </View>
+          <Text style={styles.urlHelperText}>
+            The song title will be extracted from the URL — no audio is downloaded
+          </Text>
         </View>
 
         {/* Error */}
@@ -711,11 +738,11 @@ export default function HomeScreen() {
         {/* Generate Button */}
         <AnimatedPressable
           onPress={handleGenerate}
-          disabled={isLoading || !songTitle.trim()}
+          disabled={generateDisabled}
           style={styles.generateBtn}
           scaleValue={0.97}
         >
-          <View style={[styles.generateBtnInner, (isLoading || !songTitle.trim()) && styles.generateBtnDisabled]}>
+          <View style={[styles.generateBtnInner, generateDisabled && styles.generateBtnDisabled]}>
             {isLoading ? (
               <View style={styles.generateBtnRow}>
                 <ActivityIndicator color={C.bg} size="small" style={{ marginRight: 10 }} />
@@ -986,8 +1013,14 @@ const styles = StyleSheet.create({
     letterSpacing: 0.3,
   },
 
-  // Input
-  input: {
+  // URL Input row
+  urlInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  urlInput: {
+    flex: 1,
     backgroundColor: C.surfaceAlt,
     borderRadius: 14,
     borderWidth: 1,
@@ -997,6 +1030,26 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: C.text,
     fontWeight: '400',
+  },
+  pasteBtn: {
+    height: 44,
+    paddingHorizontal: 16,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    borderColor: C.gold,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pasteBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.gold,
+    letterSpacing: 0.3,
+  },
+  urlHelperText: {
+    fontSize: 12,
+    color: C.textSub,
+    lineHeight: 17,
   },
 
   // Error

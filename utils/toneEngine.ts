@@ -23,8 +23,8 @@ function generatePCMSamples(
   const samples = new Float32Array(new ArrayBuffer(numSamples * 4));
   const amplitude = Math.min(velocity, 1.0);
 
-  // Attack: 30ms smooth cosine fade-in
-  const attackSamples = Math.floor(sampleRate * 0.03);
+  // Attack: 5-second smooth cosine fade-in (clamped to 45% of note if short)
+  const attackSamples = Math.min(Math.floor(sampleRate * 5.0), Math.floor(numSamples * 0.45));
   // 5-second fade-out
   const releaseSamples = Math.min(numSamples, Math.floor(sampleRate * 5.0));
 
@@ -256,11 +256,11 @@ export function playMelodySequence(
         const source = ctx.createBufferSource();
         source.buffer = capturedBuffer;
 
-        // Soft onset: gain ramp from 0 → 1 over 50ms
+        // Soft onset: gain ramp from 0 → 1 over 5 seconds
         const gainNode = ctx.createGain();
         const now = ctx.currentTime;
         gainNode.gain.setValueAtTime(0, now);
-        gainNode.gain.linearRampToValueAtTime(1.0, now + 0.05);
+        gainNode.gain.linearRampToValueAtTime(1.0, now + 5.0);
 
         // 5-second gain fade-out at the end (Web Audio path, independent of PCM envelope)
         const noteDurationSec = capturedDurationMs / 1000;
