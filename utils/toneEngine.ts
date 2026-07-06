@@ -22,17 +22,16 @@ function generatePCMSamples(
   const numSamples = Math.floor((sampleRate * durationMs) / 1000);
   const samples = new Float32Array(new ArrayBuffer(numSamples * 4));
   const amplitude = Math.min(velocity, 1.0);
-  const attackSamples = Math.min(numSamples * 0.1, sampleRate * 0.02);
-  const releaseSamples = Math.min(numSamples * 0.25, sampleRate * 0.08);
+  // Legato: 30ms attack, no release — next note's attack covers the transition
+  const attackSamples = Math.min(numSamples * 0.15, Math.floor(sampleRate * 0.03));
 
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
     let env = 1.0;
     if (i < attackSamples) {
       env = i / attackSamples;
-    } else if (i > numSamples - releaseSamples) {
-      env = (numSamples - i) / releaseSamples;
     }
+    // No release envelope — sustain at full amplitude until end
 
     // Bowl-like timbre with harmonics
     samples[i] =
@@ -198,21 +197,29 @@ export function playMelodySequence(
     const ctx = getAudioContext();
     const sources: AudioBufferSourceNode[] = [];
     let cumulativeMs = 0;
+    const LEGATO_OVERLAP_MS = 80;
 
     for (let i = 0; i < notes.length; i++) {
       const note = notes[i];
       if (note.platform !== 'web') continue;
-      const startMs = cumulativeMs;
+      // Legato: start 80ms before previous note ends (clamp first note to 0)
+      const startMs = Math.max(0, cumulativeMs - (i === 0 ? 0 : LEGATO_OVERLAP_MS));
       cumulativeMs += note.duration_ms;
       const capturedBuffer = note.audioBuffer;
 
       const t = setTimeout(() => {
         if (stopped) return;
-        console.log('[ToneEngine] Playing note (web)', { index: i, duration_ms: note.duration_ms });
+        console.log('[ToneEngine] Playing note (web)', { index: i, startMs, duration_ms: note.duration_ms });
         onNoteIndex(i);
         const source = ctx.createBufferSource();
         source.buffer = capturedBuffer;
-        source.connect(ctx.destination);
+        // Legato attack: gain ramp from 0 → 1 over 30ms via GainNode
+        const gainNode = ctx.createGain();
+        const now = ctx.currentTime;
+        gainNode.gain.setValueAtTime(0, now);
+        gainNode.gain.linearRampToValueAtTime(1.0, now + 0.03);
+        source.connect(gainNode);
+        gainNode.connect(ctx.destination);
         source.start();
         sources.push(source);
       }, startMs);
@@ -245,17 +252,19 @@ export function playMelodySequence(
     // Native path — dynamic import players
     const players: { remove: () => void }[] = [];
     let cumulativeMs = 0;
+    const LEGATO_OVERLAP_MS = 80;
 
     for (let i = 0; i < notes.length; i++) {
       const note = notes[i];
       if (note.platform !== 'native') continue;
-      const startMs = cumulativeMs;
+      // Legato: start 80ms before previous note ends (clamp first note to 0)
+      const startMs = Math.max(0, cumulativeMs - (i === 0 ? 0 : LEGATO_OVERLAP_MS));
       cumulativeMs += note.duration_ms;
       const capturedUri = note.fileUri;
 
       const t = setTimeout(async () => {
         if (stopped) return;
-        console.log('[ToneEngine] Playing note (native)', { index: i, fileUri: capturedUri, duration_ms: note.duration_ms });
+        console.log('[ToneEngine] Playing note (native)', { index: i, startMs, fileUri: capturedUri, duration_ms: note.duration_ms });
         onNoteIndex(i);
         try {
           const { createAudioPlayer } = await import('expo-audio');
