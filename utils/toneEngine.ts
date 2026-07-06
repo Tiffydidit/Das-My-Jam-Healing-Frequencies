@@ -94,6 +94,10 @@ export function generatePCMSamples(
 
 let _audioCtx: AudioContext | null = null;
 
+// Session counter — incremented on each playMelodySequence call to invalidate
+// stale intervals/timeouts from prior sessions.
+let _sessionId = 0;
+
 export function getAudioContext(): AudioContext {
   if (!_audioCtx) {
     const Ctor =
@@ -257,8 +261,10 @@ export function playMelodySequence(
     const trackingIntervalRef: { current: ReturnType<typeof setInterval> | null } = { current: null };
     const completionTimerRef: { current: ReturnType<typeof setTimeout> | null } = { current: null };
 
+    const sessionId = ++_sessionId;
+
     (async () => {
-      ctx.resume(); // best-effort sync resume; gesture handler already resumed on web
+      await ctx.resume(); // MUST await so ctx.currentTime is live before scheduling
       if (stopped) return;
 
       const schedule: { startTimeSec: number; index: number; fired: boolean }[] = [];
@@ -371,7 +377,7 @@ export function playMelodySequence(
 
       // onNoteIndex tracking via 100ms interval against ctx.currentTime
       trackingIntervalRef.current = setInterval(() => {
-        if (stopped) {
+        if (stopped || _sessionId !== sessionId) {
           if (trackingIntervalRef.current) clearInterval(trackingIntervalRef.current);
           return;
         }
@@ -387,7 +393,7 @@ export function playMelodySequence(
 
       // Completion callback based on total wall-clock duration
       completionTimerRef.current = setTimeout(() => {
-        if (!stopped) {
+        if (!stopped && _sessionId === sessionId) {
           if (trackingIntervalRef.current) clearInterval(trackingIntervalRef.current);
           console.log('[ToneEngine] Melody playback complete (web)');
           onComplete();
