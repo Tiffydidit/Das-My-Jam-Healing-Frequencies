@@ -11,7 +11,7 @@ export function semitoneToFrequency(baseHz: number, semitoneOffset: number): num
   return baseHz * Math.pow(2, semitoneOffset / 12);
 }
 
-// ─── Shared PCM generator — violin/bowed-string synthesis ────────────────────
+// ─── Shared PCM generator — Tibetan singing bowl synthesis ───────────────────
 
 function generatePCMSamples(
   frequencyHz: number,
@@ -23,86 +23,59 @@ function generatePCMSamples(
   const samples = new Float32Array(new ArrayBuffer(numSamples * 4));
   const amplitude = Math.min(velocity, 1.0);
 
-  // Violin: 80ms bow-attack, 120ms release
-  const attackSamples = Math.min(Math.floor(sampleRate * 0.08), Math.floor(numSamples * 0.45));
-  const releaseSamples = Math.min(Math.floor(sampleRate * 0.12), Math.floor(numSamples * 0.45));
-  const releaseStart = numSamples - releaseSamples;
-
-  // Vibrato — delayed onset: no vibrato in first 150ms, ramp up over 200ms
-  const vibratoDepth = 0.006;
-  const vibratoRate = 5.2; // Hz
-  const vibratoOnset = 0.15; // seconds before vibrato starts
-  const vibratoRamp = 0.20;  // seconds to ramp to full depth
-
-  // Tremolo — subtle bow pressure variation
-  const tremoloDepth = 0.02;
-  const tremoloRate = 3.8; // Hz
-
-  // Violin harmonics: sawtooth-like bowed-string series
+  // Singing bowl inharmonic partials
   const harmonics: [number, number][] = [
-    [1.0, 0.55], // fundamental — strong
-    [2.0, 0.20], // octave
-    [3.0, 0.10], // fifth above octave
-    [4.0, 0.07], // two octaves
-    [5.0, 0.05], // major third above two octaves
-    [6.0, 0.03], // — weights sum to 1.0
+    [1.0,   0.60],
+    [2.756, 0.22],
+    [5.404, 0.10],
+    [8.933, 0.05],
+    [14.27, 0.03],
   ];
+
+  // Vibrato — gentle bowl resonance shimmer, starts immediately
+  const vibratoDepth = 0.003;
+  const vibratoRate = 5.5; // Hz
+
+  // Tremolo — slow amplitude swell like a struck bowl ringing
+  const tremoloDepth = 0.04;
+  const tremoloRate = 4.2; // Hz
+
+  // Envelope: 5-second cosine attack, clamped to 45% of note length
+  const attackSamples = Math.min(Math.floor(sampleRate * 5.0), Math.floor(numSamples * 0.45));
+  // 5-second cosine release over last portion of note
+  const releaseSamples = Math.min(numSamples, Math.floor(sampleRate * 5.0));
+  const releaseStart = numSamples - releaseSamples;
 
   // Per-harmonic phase accumulators
   const phases = new Float32Array(harmonics.length);
 
-  // Bow noise: filtered noise burst at onset (first 60ms)
-  const bowNoiseSamples = Math.floor(sampleRate * 0.06);
-
-  // Pink noise state
-  let prevNoise = 0;
-
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
 
-    // Attack envelope: 80ms cosine fade-in
+    // Attack envelope: 5s cosine fade-in
     let env = 1.0;
     if (i < attackSamples) {
       env = 0.5 * (1 - Math.cos(Math.PI * i / attackSamples));
     }
 
-    // Release envelope: 120ms cosine fade-out at end
+    // Release envelope: 5s cosine fade-out at end
     if (i >= releaseStart) {
       const releaseProgress = (i - releaseStart) / releaseSamples;
       env *= 0.5 * (1 + Math.cos(Math.PI * releaseProgress));
     }
 
-    // Swell: slight bow pressure increase — peaks at 110% at 30% through note
-    // Only apply outside attack/release regions
-    if (i >= attackSamples && i < releaseStart) {
-      const swellPoint = numSamples * 0.30;
-      const swellAmp = i < swellPoint
-        ? 1.0 + 0.10 * (i / swellPoint)
-        : 1.10 - 0.10 * ((i - swellPoint) / (numSamples - swellPoint));
-      env *= swellAmp;
-    }
-
-    // Tremolo — subtle bow pressure variation
+    // Tremolo — slow amplitude swell
     const tremolo = 1 - tremoloDepth * 0.5 + tremoloDepth * 0.5 * Math.sin(2 * Math.PI * tremoloRate * t);
     env *= tremolo;
 
-    // Pink noise floor (low-pass approximation: average with previous sample)
-    const rawNoise = (Math.random() * 2 - 1) * 0.004;
-    const noise = (rawNoise + prevNoise) * 0.5;
-    prevNoise = rawNoise;
+    // Analog warmth noise floor — no pink filtering
+    const noise = (Math.random() * 2 - 1) * 0.008;
 
-    // Bow noise burst at onset (first 60ms) — simulates bow hair catching string
-    const bowNoise = i < bowNoiseSamples
-      ? (Math.random() * 2 - 1) * 0.015 * env
-      : 0;
+    // Vibrato — constant from the start
+    const vibratoMod = 1 + vibratoDepth * Math.sin(2 * Math.PI * vibratoRate * t);
 
-    // Vibrato with delayed onset
-    const vibratoPhase = Math.max(0, t - vibratoOnset);
-    const vibratoEnv = Math.min(1.0, vibratoPhase / vibratoRamp);
-    const vibratoMod = 1 + vibratoDepth * vibratoEnv * Math.sin(2 * Math.PI * vibratoRate * t);
-
-    // Accumulate harmonics with vibrato
-    let sample = noise + bowNoise;
+    // Accumulate inharmonic partials with vibrato
+    let sample = noise;
     for (let h = 0; h < harmonics.length; h++) {
       const [mult, weight] = harmonics[h];
       const freq = frequencyHz * mult;
@@ -253,13 +226,11 @@ export interface PlaybackController {
   stop: () => void;
 }
 
-// ─── Legato crossfade: 120ms fixed window ────────────────────────────────────
-// Each note plays its full duration. The next note starts CROSSFADE_SEC before
-// the current note ends — at any moment only 2 notes overlap (clean, no pile-up).
-const CROSSFADE_SEC = 0.12;
-const CROSSFADE_MS = 120;
+// ─── Legato crossfade: 4800ms fixed window (bowl notes melt into each other) ─
+const CROSSFADE_MS = 4800;
+const CROSSFADE_SEC = CROSSFADE_MS / 1000;
 
-// Play a sequence of prepared notes with violin legato crossfade
+// Play a sequence of prepared notes with singing bowl legato crossfade
 export function playMelodySequence(
   notes: PreparedNote[],
   onNoteIndex: (index: number) => void,
@@ -300,20 +271,20 @@ export function playMelodySequence(
       source.buffer = note.audioBuffer;
 
       const gainNode = ctx.createGain();
-      // 80ms attack
+      // 5s attack matching PCM envelope
       gainNode.gain.setValueAtTime(0, startTimeSec);
-      gainNode.gain.linearRampToValueAtTime(velocity, startTimeSec + 0.08);
-      // hold through body
-      gainNode.gain.setValueAtTime(velocity, startTimeSec + durationSec - 0.12);
-      // 120ms release
-      gainNode.gain.linearRampToValueAtTime(0, startTimeSec + durationSec);
+      gainNode.gain.linearRampToValueAtTime(velocity, startTimeSec + 5.0);
+      // 5s release at end (only if note is long enough)
+      if (durationSec > 5.1) {
+        gainNode.gain.setValueAtTime(velocity, startTimeSec + durationSec - 5.0);
+        gainNode.gain.linearRampToValueAtTime(0, startTimeSec + durationSec);
+      }
 
       source.connect(gainNode);
       gainNode.connect(ctx.destination);
 
-      // tiny tail so the gain ramp completes cleanly
       source.start(startTimeSec);
-      source.stop(startTimeSec + durationSec + 0.05);
+      source.stop(startTimeSec + durationSec + 0.2);
       sources.push(source);
 
       schedule.push({ startTimeSec, index: i, fired: false });
