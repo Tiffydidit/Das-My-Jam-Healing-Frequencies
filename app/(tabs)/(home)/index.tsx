@@ -19,6 +19,7 @@ import {
   cleanupNoteFiles,
   PreparedNote,
   PlaybackController,
+  MelodyNote,
 } from '@/utils/toneEngine';
 import { getCachedMelody, setCachedMelody, clearMelodyCache } from '@/utils/melodyCache';
 
@@ -40,6 +41,10 @@ const C = {
   playing: '#FFD700',
 };
 
+// ─── Constants ────────────────────────────────────────────────────────────────
+const TOTAL_DURATION_MS = 71000;
+const TOTAL_SECONDS = 71;
+
 // ─── Frequency data ───────────────────────────────────────────────────────────
 interface FrequencyOption {
   hz: number;
@@ -58,6 +63,37 @@ const FREQUENCIES: FrequencyOption[] = [
 ];
 
 const API_BASE = 'https://z4v56rsxaac455ewv3xzyr2xgv7ddbaq.app.specular.dev';
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+function enforceExactDuration(notes: MelodyNote[]): MelodyNote[] {
+  const totalMs = notes.reduce((sum, n) => sum + n.duration_ms, 0);
+  if (totalMs >= TOTAL_DURATION_MS) return notes;
+
+  // Loop cyclically until we reach or exceed 71000ms
+  const looped: MelodyNote[] = [];
+  let accumulated = 0;
+  let i = 0;
+  while (accumulated < TOTAL_DURATION_MS) {
+    const note = notes[i % notes.length];
+    const remaining = TOTAL_DURATION_MS - accumulated;
+    if (note.duration_ms <= remaining) {
+      looped.push({ ...note });
+      accumulated += note.duration_ms;
+    } else {
+      looped.push({ ...note, duration_ms: remaining });
+      accumulated = TOTAL_DURATION_MS;
+    }
+    i++;
+  }
+  return looped;
+}
+
+function formatCountdown(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  const sStr = s < 10 ? `0${s}` : `${s}`;
+  return `${m}:${sStr}`;
+}
 
 // ─── Animated Pressable ───────────────────────────────────────────────────────
 function AnimatedPressable({
@@ -291,9 +327,36 @@ export default function HomeScreen() {
   const [preparedNotes, setPreparedNotes] = useState<PreparedNote[] | null>(null);
   const [playbackController, setPlaybackController] = useState<PlaybackController | null>(null);
   const [cacheCleared, setCacheCleared] = useState(false);
+  const [countdownSeconds, setCountdownSeconds] = useState(TOTAL_SECONDS);
   const cacheClearedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const countdownInterval = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const progress = totalNotes > 0 ? currentNoteIndex / totalNotes : 0;
+
+  // ─── Countdown timer ────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (isPlaying) {
+      countdownInterval.current = setInterval(() => {
+        setCountdownSeconds((prev) => {
+          if (prev <= 1) {
+            if (countdownInterval.current) clearInterval(countdownInterval.current);
+            return 0;
+          }
+          return prev - 1;
+        });
+      }, 1000);
+    } else {
+      if (countdownInterval.current) clearInterval(countdownInterval.current);
+    }
+    return () => {
+      if (countdownInterval.current) clearInterval(countdownInterval.current);
+    };
+  }, [isPlaying]);
+
+  const resetCountdown = useCallback(() => {
+    if (countdownInterval.current) clearInterval(countdownInterval.current);
+    setCountdownSeconds(TOTAL_SECONDS);
+  }, []);
 
   const handleFrequencySelect = useCallback((freq: FrequencyOption) => {
     console.log('[UI] Frequency selected', { hz: freq.hz, name: freq.name });
@@ -311,7 +374,8 @@ export default function HomeScreen() {
     playbackController?.stop();
     setIsPlaying(false);
     setCurrentNoteIndex(0);
-  }, [playbackController]);
+    resetCountdown();
+  }, [playbackController, resetCountdown]);
 
   const handlePlayPause = useCallback(() => {
     if (isPlaying) {
@@ -322,6 +386,7 @@ export default function HomeScreen() {
       if (Platform.OS === 'ios') {
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       }
+      resetCountdown();
       setCurrentNoteIndex(0);
       setIsPlaying(true);
       const controller = playMelodySequence(
@@ -334,7 +399,7 @@ export default function HomeScreen() {
       );
       setPlaybackController(controller);
     }
-  }, [isPlaying, preparedNotes, handleStop]);
+  }, [isPlaying, preparedNotes, handleStop, resetCountdown]);
 
   const handleClearCache = useCallback(async () => {
     console.log('[UI] Clear Cache button pressed');
@@ -351,6 +416,59 @@ export default function HomeScreen() {
       console.error('[UI] Clear cache error', err);
     }
   }, []);
+
+  const handlePlayPlainFrequency = useCallback(async () => {
+    console.log('[UI] Play Plain Frequency button pressed', { hz: selectedFreq.hz });
+    if (Platform.OS === 'ios') {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    }
+
+    // Stop any current playback
+    playbackController?.stop();
+    setIsPlaying(false);
+    setCurrentNoteIndex(0);
+    resetCountdown();
+
+    // Cleanup old notes
+    if (preparedNotes) {
+      cleanupNoteFiles(preparedNotes).catch(() => {});
+      setPreparedNotes(null);
+    }
+
+    setIsPreparingAudio(true);
+    setError(null);
+
+    const plainTitle = `${selectedFreq.hz} Hz — Pure Tone`;
+    setNowPlayingTitle(plainTitle);
+
+    try {
+      const rawNotes: MelodyNote[] = [{ semitone_offset: 0, duration_ms: TOTAL_DURATION_MS, velocity: 0.7 }];
+      console.log('[Audio] Preparing plain tone', { hz: selectedFreq.hz, duration_ms: TOTAL_DURATION_MS });
+      const notes = await prepareMelodyNotes(rawNotes, selectedFreq.hz);
+      setTotalNotes(notes.length);
+      setPreparedNotes(notes);
+      setIsPreparingAudio(false);
+
+      console.log('[UI] Auto-playing plain tone');
+      resetCountdown();
+      setCurrentNoteIndex(0);
+      setIsPlaying(true);
+      const controller = playMelodySequence(
+        notes,
+        (idx) => setCurrentNoteIndex(idx),
+        () => {
+          setIsPlaying(false);
+          setCurrentNoteIndex(0);
+        }
+      );
+      setPlaybackController(controller);
+    } catch (err: unknown) {
+      console.error('[UI] Play plain frequency error', err);
+      setIsPreparingAudio(false);
+      const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
+      setError(message);
+    }
+  }, [selectedFreq, playbackController, preparedNotes, resetCountdown]);
 
   const handleGenerate = useCallback(async () => {
     if (!songTitle.trim()) {
@@ -371,6 +489,7 @@ export default function HomeScreen() {
     playbackController?.stop();
     setIsPlaying(false);
     setCurrentNoteIndex(0);
+    resetCountdown();
 
     // Cleanup old notes
     if (preparedNotes) {
@@ -439,14 +558,26 @@ export default function HomeScreen() {
         setNowPlayingTitle(songTitle.trim());
       }
 
+      // Enforce 71-second duration client-side
+      const loopedRaw = enforceExactDuration(rawNotes);
+      const loopedTotal = loopedRaw.reduce((s, n) => s + n.duration_ms, 0);
+      if (loopedTotal !== rawNotes.reduce((s: number, n: MelodyNote) => s + n.duration_ms, 0)) {
+        console.log('[Audio] Notes looped to enforce 71s duration', {
+          originalCount: rawNotes.length,
+          loopedCount: loopedRaw.length,
+          totalMs: loopedTotal,
+        });
+      }
+
       setIsPreparingAudio(true);
-      const notes = await prepareMelodyNotes(rawNotes, selectedFreq.hz);
+      const notes = await prepareMelodyNotes(loopedRaw, selectedFreq.hz);
       setTotalNotes(notes.length);
       setPreparedNotes(notes);
       setIsPreparingAudio(false);
 
       // Auto-play
       console.log('[UI] Auto-playing melody after generation');
+      resetCountdown();
       setCurrentNoteIndex(0);
       setIsPlaying(true);
       const controller = playMelodySequence(
@@ -465,7 +596,7 @@ export default function HomeScreen() {
       const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
       setError(message);
     }
-  }, [songTitle, selectedFreq, playbackController, preparedNotes, nowPlayingTitle]);
+  }, [songTitle, selectedFreq, playbackController, preparedNotes, nowPlayingTitle, resetCountdown]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -475,12 +606,15 @@ export default function HomeScreen() {
         cleanupNoteFiles(preparedNotes).catch(() => {});
       }
       if (cacheClearedTimer.current) clearTimeout(cacheClearedTimer.current);
+      if (countdownInterval.current) clearInterval(countdownInterval.current);
     };
   }, []);
 
   const isLoading = isGenerating || isPreparingAudio;
   const loadingLabel = isGenerating ? 'Generating melody…' : 'Preparing audio…';
   const hasNowPlaying = !!nowPlayingTitle && preparedNotes !== null;
+  const countdownDisplay = formatCountdown(countdownSeconds);
+  const freqTimerLine = `${selectedFreq.hz} Hz · ${selectedFreq.name}  ·  ${countdownDisplay}`;
 
   return (
     <View style={[styles.root, { paddingTop: insets.top }]}>
@@ -530,6 +664,24 @@ export default function HomeScreen() {
             })}
           </ScrollView>
         </View>
+
+        {/* Play Plain Frequency Button */}
+        <AnimatedPressable
+          onPress={handlePlayPlainFrequency}
+          disabled={isLoading}
+          scaleValue={0.97}
+        >
+          <View style={[styles.plainFreqBtn, isLoading && styles.plainFreqBtnDisabled]}>
+            {isPreparingAudio && !isGenerating ? (
+              <View style={styles.generateBtnRow}>
+                <ActivityIndicator color={C.gold} size="small" style={{ marginRight: 10 }} />
+                <Text style={styles.plainFreqBtnText}>Preparing audio…</Text>
+              </View>
+            ) : (
+              <Text style={styles.plainFreqBtnText}>Play Plain Frequency</Text>
+            )}
+          </View>
+        </AnimatedPressable>
 
         {/* Song Input */}
         <View style={styles.section}>
@@ -586,7 +738,7 @@ export default function HomeScreen() {
               {nowPlayingTitle}
             </Text>
             <Text style={styles.nowPlayingFreq}>
-              {selectedFreq.hz} Hz · {selectedFreq.name}
+              {freqTimerLine}
             </Text>
 
             <ProgressBar progress={progress} />
@@ -812,6 +964,26 @@ const styles = StyleSheet.create({
   },
   freqPillNameActive: {
     color: C.gold,
+  },
+
+  // Plain Frequency Button
+  plainFreqBtn: {
+    borderWidth: 1.5,
+    borderColor: C.gold,
+    borderRadius: 14,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'transparent',
+  },
+  plainFreqBtnDisabled: {
+    opacity: 0.5,
+  },
+  plainFreqBtnText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: C.gold,
+    letterSpacing: 0.3,
   },
 
   // Input
