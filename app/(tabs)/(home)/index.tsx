@@ -490,7 +490,7 @@ export default function HomeScreen() {
 
         {/* Song Input */}
         <View style={styles.section}>
-          <Text style={styles.sectionLabel}>Song to play as healing frequencies</Text>
+          <Text style={styles.sectionLabel}>Song To Play As Healing Frequency</Text>
           <TextInput
             style={styles.input}
             value={songTitle}
