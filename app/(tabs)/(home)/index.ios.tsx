@@ -264,8 +264,6 @@ export default function HomeScreen() {
 
   const [selectedFreq, setSelectedFreq] = useState<FrequencyOption>(FREQUENCIES[2]);
   const [youtubeUrl, setYoutubeUrl] = useState('');
-  const [fullSong, setFullSong] = useState(false);
-  const [songDurationMs, setSongDurationMs] = useState(TOTAL_DURATION_MS);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isPreparingAudio, setIsPreparingAudio] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -304,9 +302,9 @@ export default function HomeScreen() {
 
   const resetCountdown = useCallback((durationMs?: number) => {
     if (countdownInterval.current) clearInterval(countdownInterval.current);
-    const ms = durationMs ?? songDurationMs;
+    const ms = durationMs ?? TOTAL_DURATION_MS;
     setCountdownSeconds(Math.round(ms / 1000));
-  }, [songDurationMs]);
+  }, []);
 
   const handleFrequencySelect = useCallback((freq: FrequencyOption) => {
     console.log('[UI] Frequency selected', { hz: freq.hz, name: freq.name });
@@ -320,8 +318,8 @@ export default function HomeScreen() {
     playbackController?.stop();
     setIsPlaying(false);
     setCurrentNoteIndex(0);
-    resetCountdown(songDurationMs);
-  }, [playbackController, resetCountdown, songDurationMs]);
+    resetCountdown(TOTAL_DURATION_MS);
+  }, [playbackController, resetCountdown]);
 
   const handlePlayPause = useCallback(() => {
     if (Platform.OS === 'web') { try { getAudioContext().resume(); } catch {} }
@@ -331,7 +329,7 @@ export default function HomeScreen() {
     } else if (preparedNotes && preparedNotes.length > 0) {
       console.log('[UI] Play button pressed', { noteCount: preparedNotes.length });
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      resetCountdown(songDurationMs);
+      resetCountdown(TOTAL_DURATION_MS);
       setCurrentNoteIndex(0);
       setIsPlaying(true);
       const controller = playMelodySequence(
@@ -344,7 +342,7 @@ export default function HomeScreen() {
       );
       setPlaybackController(controller);
     }
-  }, [isPlaying, preparedNotes, handleStop, resetCountdown, songDurationMs]);
+  }, [isPlaying, preparedNotes, handleStop, resetCountdown]);
 
   const handleClearCache = useCallback(async () => {
     console.log('[UI] Clear Cache button pressed');
@@ -368,7 +366,6 @@ export default function HomeScreen() {
     playbackController?.stop();
     setIsPlaying(false);
     setCurrentNoteIndex(0);
-    setSongDurationMs(TOTAL_DURATION_MS);
     resetCountdown(TOTAL_DURATION_MS);
 
     // Cleanup old notes
@@ -425,11 +422,9 @@ export default function HomeScreen() {
       return;
     }
 
-    const modeSuffix = fullSong ? '_full' : '_chorus';
     console.log('[UI] Generate Melody button pressed', {
       youtubeUrl: trimmedUrl,
       frequencyHz: selectedFreq.hz,
-      fullSong,
     });
 
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -449,22 +444,18 @@ export default function HomeScreen() {
     setNowPlayingTitle('');
 
     try {
-      // Check cache first — key includes mode suffix
-      const cacheUrl = trimmedUrl + modeSuffix;
-      const cached = await getCachedMelody(cacheUrl, selectedFreq.hz);
+      const cached = await getCachedMelody(trimmedUrl, selectedFreq.hz);
       let rawNotes = cached;
-      let resolvedDurationMs = TOTAL_DURATION_MS;
 
       if (cached) {
-        console.log(`[UI] Cache hit for "${trimmedUrl}" at ${selectedFreq.hz}Hz (${fullSong ? 'full' : 'chorus'}) — skipping API call`);
+        console.log(`[UI] Cache hit for "${trimmedUrl}" at ${selectedFreq.hz}Hz — skipping API call`);
         setIsGenerating(false);
         setNowPlayingTitle(trimmedUrl);
       } else {
-        const requestBody: Record<string, unknown> = {
+        const requestBody = {
           youtube_url: trimmedUrl,
           base_frequency_hz: selectedFreq.hz,
         };
-        if (fullSong) requestBody.full_song = true;
 
         console.log('[Network] POST /api/melody/generate', requestBody);
 
@@ -492,29 +483,25 @@ export default function HomeScreen() {
           throw new Error('No melody notes returned from server.');
         }
 
-        resolvedDurationMs = data.total_duration_ms || TOTAL_DURATION_MS;
         rawNotes = data.notes;
         setIsGenerating(false);
 
-        // Save to cache (mode-keyed)
-        await setCachedMelody(cacheUrl, selectedFreq.hz, data.notes);
+        await setCachedMelody(trimmedUrl, selectedFreq.hz, data.notes);
 
         setNowPlayingTitle(data.title_display || trimmedUrl);
       }
 
       if (!rawNotes) throw new Error('No melody notes available.');
 
-      setSongDurationMs(resolvedDurationMs);
-
       // Enforce target duration client-side
-      const loopedRaw = enforceExactDuration(rawNotes, resolvedDurationMs);
+      const loopedRaw = enforceExactDuration(rawNotes, TOTAL_DURATION_MS);
       const loopedTotal = loopedRaw.reduce((s, n) => s + n.duration_ms, 0);
       if (loopedTotal !== rawNotes.reduce((s: number, n: MelodyNote) => s + n.duration_ms, 0)) {
         console.log('[Audio] Notes looped to enforce target duration', {
           originalCount: rawNotes.length,
           loopedCount: loopedRaw.length,
           totalMs: loopedTotal,
-          targetMs: resolvedDurationMs,
+          targetMs: TOTAL_DURATION_MS,
         });
       }
 
@@ -525,7 +512,7 @@ export default function HomeScreen() {
       setIsPreparingAudio(false);
 
       console.log('[UI] Auto-playing melody after generation');
-      resetCountdown(resolvedDurationMs);
+      resetCountdown(TOTAL_DURATION_MS);
       setCurrentNoteIndex(0);
       setIsPlaying(true);
       const controller = playMelodySequence(
@@ -545,7 +532,7 @@ export default function HomeScreen() {
       const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
       setError(message);
     }
-  }, [youtubeUrl, selectedFreq, fullSong, playbackController, preparedNotes, resetCountdown]);
+  }, [youtubeUrl, selectedFreq, playbackController, preparedNotes, resetCountdown]);
 
   useEffect(() => {
     return () => {
@@ -664,34 +651,6 @@ export default function HomeScreen() {
               <Text style={styles.errorText}>{error}</Text>
             </View>
           )}
-
-          {/* Mode Toggle */}
-          <View style={styles.modeToggleContainer}>
-            <View style={styles.modeToggleTrack}>
-              <Pressable
-                style={[styles.modeToggleOption, !fullSong && styles.modeToggleOptionActive]}
-                onPress={() => {
-                  console.log('[UI] Mode toggle pressed: Chorus');
-                  setFullSong(false);
-                }}
-              >
-                <Text style={[styles.modeToggleText, !fullSong && styles.modeToggleTextActive]}>
-                  Chorus (1:11)
-                </Text>
-              </Pressable>
-              <Pressable
-                style={[styles.modeToggleOption, fullSong && styles.modeToggleOptionActive]}
-                onPress={() => {
-                  console.log('[UI] Mode toggle pressed: Full Song');
-                  setFullSong(true);
-                }}
-              >
-                <Text style={[styles.modeToggleText, fullSong && styles.modeToggleTextActive]}>
-                  Full Song
-                </Text>
-              </Pressable>
-            </View>
-          </View>
 
           {/* Generate Button */}
           <AnimatedPressable
@@ -1102,41 +1061,6 @@ const styles = StyleSheet.create({
   stopBtnIcon: {
     fontSize: 18,
     color: C.textSub,
-  },
-
-  // Mode Toggle
-  modeToggleContainer: {
-    alignItems: 'center',
-  },
-  modeToggleTrack: {
-    flexDirection: 'row',
-    backgroundColor: C.surface,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: C.border,
-    padding: 3,
-  },
-  modeToggleOption: {
-    flex: 1,
-    paddingVertical: 9,
-    paddingHorizontal: 16,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  modeToggleOptionActive: {
-    backgroundColor: 'rgba(201,168,76,0.18)',
-    borderWidth: 1,
-    borderColor: C.gold,
-  },
-  modeToggleText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: C.textSub,
-    letterSpacing: 0.2,
-  },
-  modeToggleTextActive: {
-    color: C.goldBright,
   },
 
   // Clear Cache
