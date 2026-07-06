@@ -163,10 +163,11 @@ export async function prepareMelodyNotes(
   baseFrequencyHz: number
 ): Promise<PreparedNote[]> {
   console.log('[ToneEngine] Preparing melody notes', { noteCount: notes.length, baseFrequencyHz });
-  const sampleRate = 22050;
 
   if (Platform.OS === 'web') {
     const ctx = getAudioContext();
+    const sampleRate = ctx.sampleRate; // matches AudioContext — no resampling
+    console.log('[ToneEngine] Using AudioContext sampleRate (web)', { sampleRate });
     const prepared: PreparedNote[] = notes.map((note) => {
       const freq = semitoneToFrequency(baseFrequencyHz, note.semitone_offset);
       const samples = generatePCMSamples(freq, note.duration_ms, note.velocity, sampleRate);
@@ -182,6 +183,7 @@ export async function prepareMelodyNotes(
     console.log('[ToneEngine] All notes prepared (web)', { count: prepared.length });
     return prepared;
   } else {
+    const sampleRate = 44100; // native hardware expects 44100 Hz minimum for clean playback
     const { FileSystem } = await getNativeModules();
     const prepared: PreparedNote[] = [];
     for (let i = 0; i < notes.length; i++) {
@@ -243,103 +245,110 @@ export function playMelodySequence(
   if (Platform.OS === 'web') {
     // ── Web path: precision scheduling via ctx.currentTime ──────────────────
     const ctx = getAudioContext();
-
-    // CRITICAL: resume suspended AudioContext (happens after no user gesture)
-    if (ctx.state === 'suspended') {
-      console.log('[ToneEngine] Resuming suspended AudioContext');
-      ctx.resume();
-    }
-
     const sources: AudioBufferSourceNode[] = [];
+    const trackingIntervalRef: { current: ReturnType<typeof setInterval> | null } = { current: null };
+    const completionTimerRef: { current: ReturnType<typeof setTimeout> | null } = { current: null };
 
-    // Build schedule: { startTimeSec, index } for onNoteIndex tracking
-    const schedule: { startTimeSec: number; index: number; fired: boolean }[] = [];
-
-    let scheduledOffsetSec = 0;
-    const baseTime = ctx.currentTime + 0.05; // small lead-in to avoid scheduling in the past
-
-    for (let i = 0; i < notes.length; i++) {
-      const note = notes[i];
-      if (note.platform !== 'web') continue;
-
-      const startTimeSec = baseTime + scheduledOffsetSec;
-      const durationSec = note.duration_ms / 1000;
-      const velocity = Math.min(note.velocity, 1.0);
-
-      // Schedule audio with sample-accurate Web Audio API timing
-      const source = ctx.createBufferSource();
-      source.buffer = note.audioBuffer;
-
-      const gainNode = ctx.createGain();
-      // 5s attack matching PCM envelope
-      gainNode.gain.setValueAtTime(0, startTimeSec);
-      gainNode.gain.linearRampToValueAtTime(velocity, startTimeSec + 5.0);
-      // 5s release at end (only if note is long enough)
-      if (durationSec > 5.1) {
-        gainNode.gain.setValueAtTime(velocity, startTimeSec + durationSec - 5.0);
-        gainNode.gain.linearRampToValueAtTime(0, startTimeSec + durationSec);
+    // Schedule everything inside an async IIFE so we can await resume before
+    // reading ctx.currentTime — otherwise it stays frozen at 0 while suspended
+    // and all sources get scheduled in the past and are silently dropped.
+    (async () => {
+      if (ctx.state === 'suspended') {
+        console.log('[ToneEngine] Awaiting AudioContext resume...');
+        await ctx.resume();
+        console.log('[ToneEngine] AudioContext resumed, state:', ctx.state);
       }
+      if (stopped) return; // user stopped before resume completed
 
-      source.connect(gainNode);
-      gainNode.connect(ctx.destination);
+      // Build schedule: { startTimeSec, index } for onNoteIndex tracking
+      const schedule: { startTimeSec: number; index: number; fired: boolean }[] = [];
 
-      source.start(startTimeSec);
-      source.stop(startTimeSec + durationSec + 0.2);
-      sources.push(source);
+      let scheduledOffsetSec = 0;
+      const baseTime = ctx.currentTime + 0.1; // lead-in after resume
 
-      schedule.push({ startTimeSec, index: i, fired: false });
+      for (let i = 0; i < notes.length; i++) {
+        const note = notes[i];
+        if (note.platform !== 'web') continue;
 
-      console.log('[ToneEngine] Scheduled note (web)', {
-        index: i,
-        startTimeSec: startTimeSec.toFixed(3),
-        durationSec: durationSec.toFixed(3),
-      });
+        const startTimeSec = baseTime + scheduledOffsetSec;
+        const durationSec = note.duration_ms / 1000;
+        const velocity = Math.min(note.velocity, 1.0);
 
-      // Advance: full duration minus crossfade window (clamp for short notes)
-      const advance = durationSec > CROSSFADE_SEC
-        ? durationSec - CROSSFADE_SEC
-        : durationSec * 0.5;
-      scheduledOffsetSec += advance;
-    }
+        // Schedule audio with sample-accurate Web Audio API timing
+        const source = ctx.createBufferSource();
+        source.buffer = note.audioBuffer;
 
-    // Total wall-clock duration: last note's startTime + its full duration
-    const lastEntry = schedule[schedule.length - 1];
-    const lastNote = notes[lastEntry ? lastEntry.index : 0];
-    const totalWallMs = lastEntry
-      ? (lastEntry.startTimeSec - ctx.currentTime + (lastNote.duration_ms / 1000)) * 1000 + 300
-      : 300;
-
-    // onNoteIndex tracking via 100ms interval against ctx.currentTime
-    const trackingInterval = setInterval(() => {
-      if (stopped) {
-        clearInterval(trackingInterval);
-        return;
-      }
-      const now = ctx.currentTime;
-      for (const entry of schedule) {
-        if (!entry.fired && now >= entry.startTimeSec) {
-          entry.fired = true;
-          console.log('[ToneEngine] Note index callback (web)', { index: entry.index, ctxTime: now.toFixed(3) });
-          onNoteIndex(entry.index);
+        const gainNode = ctx.createGain();
+        // 5s attack matching PCM envelope
+        gainNode.gain.setValueAtTime(0, startTimeSec);
+        gainNode.gain.linearRampToValueAtTime(velocity, startTimeSec + 5.0);
+        // 5s release at end (only if note is long enough)
+        if (durationSec > 5.1) {
+          gainNode.gain.setValueAtTime(velocity, startTimeSec + durationSec - 5.0);
+          gainNode.gain.linearRampToValueAtTime(0, startTimeSec + durationSec);
         }
-      }
-    }, 100);
 
-    // Completion callback based on total wall-clock duration
-    const completionTimer = setTimeout(() => {
-      if (!stopped) {
-        clearInterval(trackingInterval);
-        console.log('[ToneEngine] Melody playback complete (web)');
-        onComplete();
+        source.connect(gainNode);
+        gainNode.connect(ctx.destination);
+
+        source.start(startTimeSec);
+        source.stop(startTimeSec + durationSec + 0.2);
+        sources.push(source);
+
+        schedule.push({ startTimeSec, index: i, fired: false });
+
+        console.log('[ToneEngine] Scheduled note (web)', {
+          index: i,
+          startTimeSec: startTimeSec.toFixed(3),
+          durationSec: durationSec.toFixed(3),
+        });
+
+        // Advance: full duration minus crossfade window (clamp for short notes)
+        const advance = durationSec > CROSSFADE_SEC
+          ? durationSec - CROSSFADE_SEC
+          : durationSec * 0.5;
+        scheduledOffsetSec += advance;
       }
-    }, totalWallMs);
+
+      // Total wall-clock duration: last note's startTime + its full duration
+      const lastEntry = schedule[schedule.length - 1];
+      const lastNote = notes[lastEntry ? lastEntry.index : 0];
+      const totalWallMs = lastEntry
+        ? (lastEntry.startTimeSec - ctx.currentTime + (lastNote.duration_ms / 1000)) * 1000 + 300
+        : 300;
+
+      // onNoteIndex tracking via 100ms interval against ctx.currentTime
+      trackingIntervalRef.current = setInterval(() => {
+        if (stopped) {
+          if (trackingIntervalRef.current) clearInterval(trackingIntervalRef.current);
+          return;
+        }
+        const now = ctx.currentTime;
+        for (const entry of schedule) {
+          if (!entry.fired && now >= entry.startTimeSec) {
+            entry.fired = true;
+            console.log('[ToneEngine] Note index callback (web)', { index: entry.index, ctxTime: now.toFixed(3) });
+            onNoteIndex(entry.index);
+          }
+        }
+      }, 100);
+
+      // Completion callback based on total wall-clock duration
+      completionTimerRef.current = setTimeout(() => {
+        if (!stopped) {
+          if (trackingIntervalRef.current) clearInterval(trackingIntervalRef.current);
+          console.log('[ToneEngine] Melody playback complete (web)');
+          onComplete();
+        }
+      }, totalWallMs);
+    })();
 
     return {
       stop: () => {
         console.log('[ToneEngine] Stopping melody playback (web)');
         stopped = true;
-        clearInterval(trackingInterval);
-        clearTimeout(completionTimer);
+        if (trackingIntervalRef.current) clearInterval(trackingIntervalRef.current);
+        if (completionTimerRef.current) clearTimeout(completionTimerRef.current);
         sources.forEach((s) => {
           try { s.stop(); } catch { /* already stopped */ }
         });
