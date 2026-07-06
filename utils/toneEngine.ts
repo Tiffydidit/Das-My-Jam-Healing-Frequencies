@@ -41,10 +41,10 @@ export function generatePCMSamples(
   const tremoloDepth = 0.04;
   const tremoloRate = 4.2; // Hz
 
-  // Envelope: 5-second cosine attack, clamped to 45% of note length
-  const attackSamples = Math.min(Math.floor(sampleRate * 5.0), Math.floor(numSamples * 0.45));
-  // 5-second cosine release over last portion of note
-  const releaseSamples = Math.min(numSamples, Math.floor(sampleRate * 5.0));
+  // Envelope: 30ms sharp attack
+  const attackSamples = Math.floor(sampleRate * 0.030);
+  // 5-second cosine release over last 80% of note
+  const releaseSamples = Math.min(Math.floor(sampleRate * 5.0), Math.floor(numSamples * 0.8));
   const releaseStart = numSamples - releaseSamples;
 
   // Per-harmonic phase accumulators
@@ -53,10 +53,10 @@ export function generatePCMSamples(
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
 
-    // Attack envelope: 5s cosine fade-in
+    // Attack envelope: 30ms linear ramp
     let env = 1.0;
     if (i < attackSamples) {
-      env = 0.5 * (1 - Math.cos(Math.PI * i / attackSamples));
+      env = i / attackSamples;
     }
 
     // Release envelope: 5s cosine fade-out at end
@@ -69,7 +69,7 @@ export function generatePCMSamples(
     const tremolo = 1 - tremoloDepth * 0.5 + tremoloDepth * 0.5 * Math.sin(2 * Math.PI * tremoloRate * t);
     env *= tremolo;
 
-    // Analog warmth noise floor — no pink filtering
+    // Analog warmth noise floor
     const noise = (Math.random() * 2 - 1) * 0.008;
 
     // Vibrato — constant from the start
@@ -280,18 +280,15 @@ export function playMelodySequence(
         const startTime = baseTime + scheduledOffsetSec;
         const endTime = startTime + durationSec;
 
-        // Envelope timings matching the PCM bowl synthesis
-        const attackDur = Math.min(5.0, durationSec * 0.45);
-        const releaseDur = Math.min(5.0, durationSec);
-        const releaseStart = endTime - releaseDur;
+        // Envelope timings: 30ms sharp attack, 5s cosine release tail
+        const attackDur = 0.030; // 30ms linear ramp
+        const releaseStart = endTime - Math.min(5.0, durationSec * 0.8);
 
         // ── Master gain node (envelope) ──────────────────────────────────────
         const masterGain = ctx.createGain();
         masterGain.gain.setValueAtTime(0, startTime);
         masterGain.gain.linearRampToValueAtTime(velocity, startTime + attackDur);
-        if (durationSec > releaseDur + attackDur) {
-          masterGain.gain.setValueAtTime(velocity, releaseStart);
-        }
+        masterGain.gain.setValueAtTime(velocity, releaseStart);
         masterGain.gain.linearRampToValueAtTime(0, endTime);
         masterGain.connect(ctx.destination);
 
@@ -307,6 +304,23 @@ export function playMelodySequence(
         tremoloLFO.stop(endTime + 0.1);
         oscillators.push(tremoloLFO);
 
+        // ── White noise floor (analog warmth) ────────────────────────────────
+        const noiseSamples = Math.ceil(ctx.sampleRate * durationSec) + 1024;
+        const noiseBuffer = ctx.createBuffer(1, noiseSamples, ctx.sampleRate);
+        const noiseData = noiseBuffer.getChannelData(0);
+        for (let s = 0; s < noiseSamples; s++) {
+          noiseData[s] = (Math.random() * 2 - 1) * 0.008;
+        }
+        const noiseSource = ctx.createBufferSource();
+        noiseSource.buffer = noiseBuffer;
+        noiseSource.loop = true;
+        const noiseGain = ctx.createGain();
+        noiseGain.gain.value = 1.0; // amplitude already baked into buffer values
+        noiseSource.connect(noiseGain);
+        noiseGain.connect(masterGain);
+        noiseSource.start(startTime);
+        noiseSource.stop(endTime + 0.1);
+
         // ── One oscillator per inharmonic partial ────────────────────────────
         for (const [mult, weight] of PARTIALS) {
           const partialFreq = freq * mult;
@@ -315,7 +329,7 @@ export function playMelodySequence(
           osc.type = 'sine';
           osc.frequency.value = partialFreq;
 
-          // Vibrato LFO per partial (5.5 Hz, depth = partialFreq * 0.003)
+          // Vibrato LFO per partial (5.5 Hz, depth = partialFreq * 0.003), starts immediately
           const vibratoLFO = ctx.createOscillator();
           vibratoLFO.type = 'sine';
           vibratoLFO.frequency.value = 5.5;
@@ -344,10 +358,11 @@ export function playMelodySequence(
           freq: freq.toFixed(2),
           startTime: startTime.toFixed(3),
           durationSec: durationSec.toFixed(3),
+          releaseStart: releaseStart.toFixed(3),
         });
 
         // Advance with 4800ms crossfade overlap
-        const advance = durationSec > CROSSFADE_SEC ? durationSec - CROSSFADE_SEC : durationSec * 0.5;
+        const advance = durationSec > CROSSFADE_SEC ? durationSec - CROSSFADE_SEC : durationSec * 0.2;
         scheduledOffsetSec += advance;
       }
 
@@ -428,7 +443,7 @@ export function playMelodySequence(
       // Advance: full duration minus crossfade window (clamp for short notes)
       const advance = capturedDurationMs > CROSSFADE_MS
         ? capturedDurationMs - CROSSFADE_MS
-        : capturedDurationMs * 0.5;
+        : capturedDurationMs * 0.2;
       scheduledOffsetMs += advance;
     }
 
