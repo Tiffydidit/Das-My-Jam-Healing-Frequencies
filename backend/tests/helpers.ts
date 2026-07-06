@@ -3,6 +3,121 @@ import { afterAll } from "bun:test";
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3001";
 
 /**
+ * Mock YouTube oEmbed API and OpenRouter API calls for testing.
+ */
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+  // Intercept YouTube oEmbed API calls
+  if (url.includes('youtube.com/oembed')) {
+    const urlParams = new URL(url).searchParams;
+    const youtubeUrl = urlParams.get('url') || '';
+
+    // Extract video ID from YouTube URL for realistic mock
+    let videoId = '';
+    try {
+      const videoUrlObj = new URL(youtubeUrl);
+      if (videoUrlObj.hostname.includes('youtu.be')) {
+        videoId = videoUrlObj.pathname.slice(1);
+      } else {
+        videoId = videoUrlObj.searchParams.get('v') || 'unknown';
+      }
+    } catch {
+      videoId = 'unknown';
+    }
+
+    return new Response(
+      JSON.stringify({
+        title: `Song from ${videoId}`,
+        author_name: 'Artist - Topic',
+        thumbnail_url: 'https://i.ytimg.com/vi/' + videoId + '/default.jpg',
+      }),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }
+    );
+  }
+
+  // Intercept OpenRouter API calls
+  if (url.includes('openrouter.ai')) {
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+
+    // Check if this is a full song or chorus request
+    const messages = body?.messages || [];
+    const isFullSong = messages.some((m: any) => m.content?.includes('complete melody'));
+
+    if (isFullSong) {
+      // Full song mock response
+      const mockResponse = {
+        total_duration_ms: 180000,
+        notes: [
+          { semitone_offset: 0, duration_ms: 500, velocity: 0.8 },
+          { semitone_offset: 2, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 4, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 5, duration_ms: 500, velocity: 0.8 },
+          { semitone_offset: 7, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 9, duration_ms: 250, velocity: 0.8 },
+        ],
+      };
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(mockResponse),
+              },
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    } else {
+      // Chorus mock response
+      const mockResponse = {
+        tempo_bpm: 120,
+        title_display: 'Test Song',
+        notes: [
+          { semitone_offset: 0, duration_ms: 500, velocity: 0.8 },
+          { semitone_offset: 2, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 4, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 5, duration_ms: 500, velocity: 0.8 },
+          { semitone_offset: 7, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 9, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 7, duration_ms: 500, velocity: 0.8 },
+          { semitone_offset: 5, duration_ms: 500, velocity: 0.8 },
+          { semitone_offset: 4, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 2, duration_ms: 250, velocity: 0.8 },
+          { semitone_offset: 0, duration_ms: 500, velocity: 0.8 },
+        ],
+      };
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify(mockResponse),
+              },
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }
+  }
+
+  // Pass through to original fetch for all other requests
+  return originalFetch(input, init);
+};
+
+/**
  * Strip Content-Type: application/json when there's no body.
  */
 function sanitizeOptions(options?: RequestInit): RequestInit | undefined {

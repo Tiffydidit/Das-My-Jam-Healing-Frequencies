@@ -69,17 +69,20 @@ describe("API Integration Tests", () => {
       expect(data.error).toBeDefined();
     });
 
-    test("Generate melody missing base_frequency_hz", async () => {
+    test("Generate melody without base_frequency_hz (optional parameter)", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Test-Mode": "true" },
         body: JSON.stringify({
           youtube_url: "https://www.youtube.com/watch?v=test",
         }),
       });
-      await expectStatus(res, 400);
+      await expectStatus(res, 200);
       const data = await res.json();
-      expect(data.error).toBeDefined();
+      expect(data.youtube_url).toBe("https://www.youtube.com/watch?v=test");
+      expect(data.tempo_bpm).toBeDefined();
+      expect(data.title_display).toBeDefined();
+      expect(Array.isArray(data.notes)).toBe(true);
     });
 
     test("Generate melody with empty request body", async () => {
@@ -119,6 +122,40 @@ describe("API Integration Tests", () => {
       await expectStatus(res, 400);
       const data = await res.json();
       expect(data.error).toBeDefined();
+    });
+
+    test("Generate full song melody", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Test-Mode": "true" },
+        body: JSON.stringify({
+          youtube_url: "https://www.youtube.com/watch?v=fullsong123",
+          base_frequency_hz: 440,
+          full_song: true,
+        }),
+      });
+      await expectStatus(res, 200);
+      const data = await res.json();
+      expect(data.section).toBeDefined();
+      expect(data.total_duration_ms).toBeDefined();
+      expect(Array.isArray(data.notes)).toBe(true);
+    });
+
+    test("Generate chorus melody (default)", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Test-Mode": "true" },
+        body: JSON.stringify({
+          youtube_url: "https://www.youtube.com/watch?v=chorus123",
+          base_frequency_hz: 440,
+          full_song: false,
+        }),
+      });
+      await expectStatus(res, 200);
+      const data = await res.json();
+      expect(data.section).toBeDefined();
+      expect(data.total_duration_ms).toBeDefined();
+      expect(Array.isArray(data.notes)).toBe(true);
     });
   });
 });
