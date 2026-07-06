@@ -7,31 +7,32 @@ describe("API Integration Tests", () => {
   // let resourceId: string;
 
   describe("Melody Generation", () => {
-    test("Generate melody with valid parameters", async () => {
+    test("Generate melody with valid parameters (youtube_url and base_frequency_hz)", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          song_title: "Ethereal Resonance",
+          youtube_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
           base_frequency_hz: 432,
         }),
       });
       await expectStatus(res, 200);
       const data = await res.json();
-      expect(data.song_title).toBe("Ethereal Resonance");
+      expect(data.youtube_url).toBe("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
       expect(data.base_frequency_hz).toBe(432);
       expect(data.tempo_bpm).toBeDefined();
       expect(data.title_display).toBeDefined();
       expect(Array.isArray(data.notes)).toBe(true);
     });
 
-    test("Generate melody with different frequency", async () => {
+    test("Generate melody with optional song_title", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          song_title: "Deep Harmony",
+          youtube_url: "https://www.youtube.com/watch?v=test123",
           base_frequency_hz: 528,
+          song_title: "Custom Song Title",
         }),
       });
       await expectStatus(res, 200);
@@ -40,7 +41,22 @@ describe("API Integration Tests", () => {
       expect(data.notes.length).toBeGreaterThan(0);
     });
 
-    test("Generate melody missing song_title", async () => {
+    test("Generate melody with different frequency", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          youtube_url: "https://www.youtube.com/watch?v=abc123xyz",
+          base_frequency_hz: 432,
+        }),
+      });
+      await expectStatus(res, 200);
+      const data = await res.json();
+      expect(data.base_frequency_hz).toBe(432);
+      expect(data.notes.length).toBeGreaterThan(0);
+    });
+
+    test("Generate melody missing youtube_url", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -58,7 +74,7 @@ describe("API Integration Tests", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          song_title: "Test Song",
+          youtube_url: "https://www.youtube.com/watch?v=test",
         }),
       });
       await expectStatus(res, 400);
@@ -82,8 +98,22 @@ describe("API Integration Tests", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          song_title: "Test Song",
+          youtube_url: "https://www.youtube.com/watch?v=test",
           base_frequency_hz: "not-a-number",
+        }),
+      });
+      await expectStatus(res, 400);
+      const data = await res.json();
+      expect(data.error).toBeDefined();
+    });
+
+    test("Generate melody with invalid youtube_url type", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          youtube_url: 12345,
+          base_frequency_hz: 432,
         }),
       });
       await expectStatus(res, 400);
