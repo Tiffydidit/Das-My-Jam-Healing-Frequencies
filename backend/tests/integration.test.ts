@@ -76,5 +76,19 @@ describe("API Integration Tests", () => {
       const data = await res.json();
       expect(data.error).toBeDefined();
     });
+
+    test("Generate melody with invalid frequency type", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_title: "Test Song",
+          base_frequency_hz: "not-a-number",
+        }),
+      });
+      await expectStatus(res, 400);
+      const data = await res.json();
+      expect(data.error).toBeDefined();
+    });
   });
 });
