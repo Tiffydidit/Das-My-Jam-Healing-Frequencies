@@ -1,0 +1,901 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  ScrollView,
+  Animated,
+  Pressable,
+  ActivityIndicator,
+  StyleSheet,
+  Platform,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Haptics from 'expo-haptics';
+import {
+  prepareMelodyNotes,
+  playMelodySequence,
+  cleanupNoteFiles,
+  PreparedNote,
+  PlaybackController,
+} from '@/utils/toneEngine';
+
+// ─── Colors ──────────────────────────────────────────────────────────────────
+const C = {
+  bg: '#0A0A14',
+  surface: '#12121F',
+  surfaceAlt: '#1A1A2E',
+  border: 'rgba(201,168,76,0.18)',
+  borderActive: '#C9A84C',
+  gold: '#C9A84C',
+  goldBright: '#E8C96A',
+  goldGlow: 'rgba(255,215,0,0.22)',
+  goldGlowStrong: 'rgba(255,215,0,0.45)',
+  text: '#F5F0E8',
+  textSub: '#8A8070',
+  textMuted: '#4A4438',
+  danger: '#E05252',
+  playing: '#FFD700',
+};
+
+// ─── Frequency data ───────────────────────────────────────────────────────────
+interface FrequencyOption {
+  hz: number;
+  label: string;
+  name: string;
+}
+
+const FREQUENCIES: FrequencyOption[] = [
+  { hz: 396, label: '396 Hz', name: 'Liberation' },
+  { hz: 417, label: '417 Hz', name: 'Change' },
+  { hz: 528, label: '528 Hz', name: 'Miracle' },
+  { hz: 639, label: '639 Hz', name: 'Connection' },
+  { hz: 741, label: '741 Hz', name: 'Expression' },
+  { hz: 852, label: '852 Hz', name: 'Awakening' },
+  { hz: 963, label: '963 Hz', name: 'Divine' },
+];
+
+const API_BASE = 'https://z4v56rsxaac455ewv3xzyr2xgv7ddbaq.app.specular.dev';
+
+// ─── Animated Pressable ───────────────────────────────────────────────────────
+function AnimatedPressable({
+  onPress,
+  style,
+  children,
+  disabled,
+  scaleValue = 0.96,
+}: {
+  onPress?: () => void;
+  style?: object | object[];
+  children: React.ReactNode;
+  disabled?: boolean;
+  scaleValue?: number;
+}) {
+  const scale = useRef(new Animated.Value(1)).current;
+
+  const animIn = useCallback(() => {
+    Animated.spring(scale, { toValue: scaleValue, useNativeDriver: true, speed: 50, bounciness: 4 }).start();
+  }, [scale, scaleValue]);
+
+  const animOut = useCallback(() => {
+    Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 50, bounciness: 4 }).start();
+  }, [scale]);
+
+  return (
+    <Animated.View style={[{ transform: [{ scale }] }, disabled && { opacity: 0.5 }]}>
+      <Pressable
+        onPressIn={animIn}
+        onPressOut={animOut}
+        onPress={onPress}
+        disabled={disabled}
+        style={style}
+      >
+        {children}
+      </Pressable>
+    </Animated.View>
+  );
+}
+
+// ─── Singing Bowl Visual ──────────────────────────────────────────────────────
+function SingingBowl({
+  isPlaying,
+  selectedHz,
+}: {
+  isPlaying: boolean;
+  selectedHz: number;
+}) {
+  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const glowAnim = useRef(new Animated.Value(0.3)).current;
+  const innerGlowAnim = useRef(new Animated.Value(0.4)).current;
+  const rotateAnim = useRef(new Animated.Value(0)).current;
+  const pulseLoop = useRef<Animated.CompositeAnimation | null>(null);
+
+  useEffect(() => {
+    if (isPlaying) {
+      pulseLoop.current = Animated.loop(
+        Animated.sequence([
+          Animated.parallel([
+            Animated.timing(pulseAnim, {
+              toValue: 1.07,
+              duration: 900,
+              useNativeDriver: true,
+            }),
+            Animated.timing(glowAnim, {
+              toValue: 0.85,
+              duration: 900,
+              useNativeDriver: true,
+            }),
+            Animated.timing(innerGlowAnim, {
+              toValue: 0.9,
+              duration: 900,
+              useNativeDriver: true,
+            }),
+          ]),
+          Animated.parallel([
+            Animated.timing(pulseAnim, {
+              toValue: 1.0,
+              duration: 900,
+              useNativeDriver: true,
+            }),
+            Animated.timing(glowAnim, {
+              toValue: 0.3,
+              duration: 900,
+              useNativeDriver: true,
+            }),
+            Animated.timing(innerGlowAnim, {
+              toValue: 0.4,
+              duration: 900,
+              useNativeDriver: true,
+            }),
+          ]),
+        ])
+      );
+      pulseLoop.current.start();
+
+      Animated.loop(
+        Animated.timing(rotateAnim, {
+          toValue: 1,
+          duration: 8000,
+          useNativeDriver: true,
+        })
+      ).start();
+    } else {
+      pulseLoop.current?.stop();
+      Animated.parallel([
+        Animated.timing(pulseAnim, { toValue: 1, duration: 400, useNativeDriver: true }),
+        Animated.timing(glowAnim, { toValue: 0.3, duration: 400, useNativeDriver: true }),
+        Animated.timing(innerGlowAnim, { toValue: 0.4, duration: 400, useNativeDriver: true }),
+      ]).start();
+      rotateAnim.stopAnimation();
+    }
+  }, [isPlaying]);
+
+  const rotate = rotateAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '360deg'],
+  });
+
+  const hzText = `${selectedHz} Hz`;
+
+  return (
+    <View style={styles.bowlContainer}>
+      {/* Outer glow ring */}
+      <Animated.View
+        style={[
+          styles.bowlGlowRing,
+          {
+            opacity: glowAnim,
+            transform: [{ scale: pulseAnim }],
+          },
+        ]}
+      />
+
+      {/* Rotating accent ring */}
+      <Animated.View
+        style={[
+          styles.bowlRotatingRing,
+          {
+            opacity: isPlaying ? 0.6 : 0.15,
+            transform: [{ rotate }],
+          },
+        ]}
+      />
+
+      {/* Outer circle */}
+      <Animated.View
+        style={[
+          styles.bowlOuter,
+          {
+            transform: [{ scale: pulseAnim }],
+          },
+        ]}
+      >
+        {/* Middle ring */}
+        <View style={styles.bowlMiddle}>
+          {/* Inner circle */}
+          <Animated.View
+            style={[
+              styles.bowlInner,
+              {
+                opacity: innerGlowAnim.interpolate({
+                  inputRange: [0.4, 0.9],
+                  outputRange: [0.7, 1.0],
+                }),
+              },
+            ]}
+          >
+            {/* Center content */}
+            <View style={styles.bowlCenter}>
+              {isPlaying ? (
+                <>
+                  <Text style={styles.bowlHzText}>{hzText}</Text>
+                  <Text style={styles.bowlPlayingLabel}>♪ playing</Text>
+                </>
+              ) : (
+                <>
+                  <Text style={styles.bowlHzText}>{hzText}</Text>
+                  <Text style={styles.bowlIdleLabel}>tap to play</Text>
+                </>
+              )}
+            </View>
+          </Animated.View>
+        </View>
+      </Animated.View>
+
+      {/* Decorative concentric rings */}
+      <View style={styles.bowlRing1} pointerEvents="none" />
+      <View style={styles.bowlRing2} pointerEvents="none" />
+    </View>
+  );
+}
+
+// ─── Progress Bar ─────────────────────────────────────────────────────────────
+function ProgressBar({ progress }: { progress: number }) {
+  const widthAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(widthAnim, {
+      toValue: progress,
+      duration: 200,
+      useNativeDriver: false,
+    }).start();
+  }, [progress]);
+
+  const widthInterp = widthAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0%', '100%'],
+  });
+
+  return (
+    <View style={styles.progressTrack}>
+      <Animated.View style={[styles.progressFill, { width: widthInterp }]} />
+    </View>
+  );
+}
+
+// ─── Main Screen ──────────────────────────────────────────────────────────────
+export default function HomeScreen() {
+  const insets = useSafeAreaInsets();
+
+  const [selectedFreq, setSelectedFreq] = useState<FrequencyOption>(FREQUENCIES[2]); // 528 Hz default
+  const [songTitle, setSongTitle] = useState('');
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isPreparingAudio, setIsPreparingAudio] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [currentNoteIndex, setCurrentNoteIndex] = useState(0);
+  const [totalNotes, setTotalNotes] = useState(0);
+  const [nowPlayingTitle, setNowPlayingTitle] = useState('');
+  const [preparedNotes, setPreparedNotes] = useState<PreparedNote[] | null>(null);
+  const [playbackController, setPlaybackController] = useState<PlaybackController | null>(null);
+
+  const progress = totalNotes > 0 ? currentNoteIndex / totalNotes : 0;
+
+  const handleFrequencySelect = useCallback((freq: FrequencyOption) => {
+    console.log('[UI] Frequency selected', { hz: freq.hz, name: freq.name });
+    if (Platform.OS === 'ios') {
+      Haptics.selectionAsync();
+    }
+    setSelectedFreq(freq);
+  }, []);
+
+  const handleStop = useCallback(() => {
+    console.log('[UI] Stop button pressed');
+    if (Platform.OS === 'ios') {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    }
+    playbackController?.stop();
+    setIsPlaying(false);
+    setCurrentNoteIndex(0);
+  }, [playbackController]);
+
+  const handlePlayPause = useCallback(() => {
+    if (isPlaying) {
+      console.log('[UI] Pause button pressed');
+      handleStop();
+    } else if (preparedNotes && preparedNotes.length > 0) {
+      console.log('[UI] Play button pressed', { noteCount: preparedNotes.length });
+      if (Platform.OS === 'ios') {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      setCurrentNoteIndex(0);
+      setIsPlaying(true);
+      const controller = playMelodySequence(
+        preparedNotes,
+        (idx) => setCurrentNoteIndex(idx),
+        () => {
+          setIsPlaying(false);
+          setCurrentNoteIndex(0);
+        }
+      );
+      setPlaybackController(controller);
+    }
+  }, [isPlaying, preparedNotes, handleStop]);
+
+  const handleGenerate = useCallback(async () => {
+    if (!songTitle.trim()) {
+      setError('Please enter a song title first.');
+      return;
+    }
+
+    console.log('[UI] Generate Melody button pressed', {
+      songTitle: songTitle.trim(),
+      frequencyHz: selectedFreq.hz,
+    });
+
+    if (Platform.OS === 'ios') {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    }
+
+    // Stop any current playback
+    playbackController?.stop();
+    setIsPlaying(false);
+    setCurrentNoteIndex(0);
+
+    // Cleanup old notes
+    if (preparedNotes) {
+      cleanupNoteFiles(preparedNotes).catch(() => {});
+      setPreparedNotes(null);
+    }
+
+    setIsGenerating(true);
+    setError(null);
+    setNowPlayingTitle('');
+
+    try {
+      console.log('[Network] POST /api/melody/generate', {
+        song_title: songTitle.trim(),
+        base_frequency_hz: selectedFreq.hz,
+      });
+
+      const response = await fetch(`${API_BASE}/api/melody/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          song_title: songTitle.trim(),
+          base_frequency_hz: selectedFreq.hz,
+        }),
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        console.warn('[Network] /api/melody/generate failed', { status: response.status, body: errText });
+        throw new Error(`Server error (${response.status}): ${errText.slice(0, 120)}`);
+      }
+
+      const data = await response.json();
+      console.log('[Network] /api/melody/generate success', {
+        noteCount: data.notes?.length,
+        tempo_bpm: data.tempo_bpm,
+        title_display: data.title_display,
+      });
+
+      if (!data.notes || !Array.isArray(data.notes) || data.notes.length === 0) {
+        throw new Error('No melody notes returned from server.');
+      }
+
+      setIsGenerating(false);
+      setIsPreparingAudio(true);
+
+      const notes = await prepareMelodyNotes(data.notes, selectedFreq.hz);
+      setTotalNotes(notes.length);
+      setPreparedNotes(notes);
+      setNowPlayingTitle(data.title_display || songTitle.trim());
+      setIsPreparingAudio(false);
+
+      // Auto-play
+      console.log('[UI] Auto-playing melody after generation');
+      setCurrentNoteIndex(0);
+      setIsPlaying(true);
+      const controller = playMelodySequence(
+        notes,
+        (idx) => setCurrentNoteIndex(idx),
+        () => {
+          setIsPlaying(false);
+          setCurrentNoteIndex(0);
+        }
+      );
+      setPlaybackController(controller);
+    } catch (err: unknown) {
+      console.error('[UI] Generate melody error', err);
+      setIsGenerating(false);
+      setIsPreparingAudio(false);
+      const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
+      setError(message);
+    }
+  }, [songTitle, selectedFreq, playbackController, preparedNotes]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      playbackController?.stop();
+      if (preparedNotes) {
+        cleanupNoteFiles(preparedNotes).catch(() => {});
+      }
+    };
+  }, []);
+
+  const isLoading = isGenerating || isPreparingAudio;
+  const loadingLabel = isGenerating ? 'Generating melody…' : 'Preparing audio…';
+  const hasNowPlaying = !!nowPlayingTitle && preparedNotes !== null;
+
+  return (
+    <View style={[styles.root, { paddingTop: insets.top }]}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 40 }]}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Header */}
+        <View style={styles.header}>
+          <Text style={styles.appTitle}>Zen Melodies</Text>
+          <Text style={styles.appSubtitle}>Healing Frequencies</Text>
+        </View>
+
+        {/* Bowl Visual */}
+        <View style={styles.bowlSection}>
+          <SingingBowl isPlaying={isPlaying} selectedHz={selectedFreq.hz} />
+        </View>
+
+        {/* Frequency Selector */}
+        <View style={styles.section}>
+          <Text style={styles.sectionLabel}>Healing Frequency</Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.freqRow}
+          >
+            {FREQUENCIES.map((freq) => {
+              const isSelected = freq.hz === selectedFreq.hz;
+              return (
+                <AnimatedPressable
+                  key={freq.hz}
+                  onPress={() => handleFrequencySelect(freq)}
+                  scaleValue={0.94}
+                >
+                  <View style={[styles.freqPill, isSelected && styles.freqPillActive]}>
+                    <Text style={[styles.freqPillHz, isSelected && styles.freqPillHzActive]}>
+                      {freq.label}
+                    </Text>
+                    <Text style={[styles.freqPillName, isSelected && styles.freqPillNameActive]}>
+                      {freq.name}
+                    </Text>
+                  </View>
+                </AnimatedPressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+
+        {/* Song Input */}
+        <View style={styles.section}>
+          <Text style={styles.sectionLabel}>Song to play as healing frequencies</Text>
+          <TextInput
+            style={styles.input}
+            value={songTitle}
+            onChangeText={(text) => {
+              setSongTitle(text);
+              if (error) setError(null);
+            }}
+            placeholder="e.g. Ring My Bell by Anita Ward"
+            placeholderTextColor={C.textMuted}
+            returnKeyType="done"
+            onSubmitEditing={handleGenerate}
+            editable={!isLoading}
+          />
+        </View>
+
+        {/* Error */}
+        {error && (
+          <View style={styles.errorBox}>
+            <Text style={styles.errorText}>{error}</Text>
+          </View>
+        )}
+
+        {/* Generate Button */}
+        <AnimatedPressable
+          onPress={handleGenerate}
+          disabled={isLoading || !songTitle.trim()}
+          style={styles.generateBtn}
+          scaleValue={0.97}
+        >
+          <View style={[styles.generateBtnInner, (isLoading || !songTitle.trim()) && styles.generateBtnDisabled]}>
+            {isLoading ? (
+              <View style={styles.generateBtnRow}>
+                <ActivityIndicator color={C.bg} size="small" style={{ marginRight: 10 }} />
+                <Text style={styles.generateBtnText}>{loadingLabel}</Text>
+              </View>
+            ) : (
+              <Text style={styles.generateBtnText}>Generate Melody</Text>
+            )}
+          </View>
+        </AnimatedPressable>
+
+        {/* Now Playing Card */}
+        {hasNowPlaying && (
+          <View style={styles.nowPlayingCard}>
+            <View style={styles.nowPlayingHeader}>
+              <View style={styles.nowPlayingDot} />
+              <Text style={styles.nowPlayingLabel}>Now Playing</Text>
+            </View>
+            <Text style={styles.nowPlayingTitle} numberOfLines={2}>
+              {nowPlayingTitle}
+            </Text>
+            <Text style={styles.nowPlayingFreq}>
+              {selectedFreq.hz} Hz · {selectedFreq.name}
+            </Text>
+
+            <ProgressBar progress={progress} />
+
+            <View style={styles.playbackControls}>
+              <AnimatedPressable onPress={handlePlayPause} scaleValue={0.92}>
+                <View style={styles.playBtn}>
+                  <Text style={styles.playBtnIcon}>{isPlaying ? '⏸' : '▶'}</Text>
+                </View>
+              </AnimatedPressable>
+
+              <AnimatedPressable onPress={handleStop} scaleValue={0.92}>
+                <View style={styles.stopBtn}>
+                  <Text style={styles.stopBtnIcon}>⏹</Text>
+                </View>
+              </AnimatedPressable>
+            </View>
+          </View>
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+// ─── Styles ───────────────────────────────────────────────────────────────────
+const BOWL_SIZE = 220;
+const BOWL_MIDDLE = 160;
+const BOWL_INNER = 100;
+
+const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+    backgroundColor: C.bg,
+  },
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingHorizontal: 20,
+    paddingTop: 8,
+    gap: 28,
+  },
+
+  // Header
+  header: {
+    alignItems: 'center',
+    paddingTop: 8,
+    gap: 4,
+  },
+  appTitle: {
+    fontSize: 30,
+    fontWeight: '700',
+    color: C.goldBright,
+    letterSpacing: -0.5,
+    fontFamily: Platform.OS === 'ios' ? 'Georgia' : 'serif',
+  },
+  appSubtitle: {
+    fontSize: 13,
+    color: C.textSub,
+    letterSpacing: 2.5,
+    textTransform: 'uppercase',
+    fontWeight: '500',
+  },
+
+  // Bowl
+  bowlSection: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: BOWL_SIZE + 60,
+  },
+  bowlContainer: {
+    width: BOWL_SIZE,
+    height: BOWL_SIZE,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bowlGlowRing: {
+    position: 'absolute',
+    width: BOWL_SIZE + 40,
+    height: BOWL_SIZE + 40,
+    borderRadius: (BOWL_SIZE + 40) / 2,
+    backgroundColor: C.goldGlow,
+  },
+  bowlRotatingRing: {
+    position: 'absolute',
+    width: BOWL_SIZE + 10,
+    height: BOWL_SIZE + 10,
+    borderRadius: (BOWL_SIZE + 10) / 2,
+    borderWidth: 1.5,
+    borderColor: C.goldBright,
+    borderStyle: 'dashed',
+  },
+  bowlOuter: {
+    width: BOWL_SIZE,
+    height: BOWL_SIZE,
+    borderRadius: BOWL_SIZE / 2,
+    borderWidth: 2.5,
+    borderColor: C.gold,
+    backgroundColor: 'rgba(201,168,76,0.07)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxShadow: '0 0 24px rgba(201,168,76,0.25)',
+  },
+  bowlMiddle: {
+    width: BOWL_MIDDLE,
+    height: BOWL_MIDDLE,
+    borderRadius: BOWL_MIDDLE / 2,
+    borderWidth: 1.5,
+    borderColor: 'rgba(232,201,106,0.5)',
+    backgroundColor: 'rgba(201,168,76,0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bowlInner: {
+    width: BOWL_INNER,
+    height: BOWL_INNER,
+    borderRadius: BOWL_INNER / 2,
+    backgroundColor: 'rgba(201,168,76,0.18)',
+    borderWidth: 1,
+    borderColor: C.goldBright,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bowlCenter: {
+    alignItems: 'center',
+    gap: 2,
+  },
+  bowlHzText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: C.goldBright,
+    letterSpacing: 0.5,
+  },
+  bowlPlayingLabel: {
+    fontSize: 10,
+    color: C.playing,
+    letterSpacing: 1,
+    fontWeight: '600',
+  },
+  bowlIdleLabel: {
+    fontSize: 9,
+    color: C.textSub,
+    letterSpacing: 0.8,
+  },
+  bowlRing1: {
+    position: 'absolute',
+    width: BOWL_SIZE - 30,
+    height: BOWL_SIZE - 30,
+    borderRadius: (BOWL_SIZE - 30) / 2,
+    borderWidth: 0.5,
+    borderColor: 'rgba(201,168,76,0.12)',
+    pointerEvents: 'none',
+  },
+  bowlRing2: {
+    position: 'absolute',
+    width: BOWL_SIZE - 60,
+    height: BOWL_SIZE - 60,
+    borderRadius: (BOWL_SIZE - 60) / 2,
+    borderWidth: 0.5,
+    borderColor: 'rgba(201,168,76,0.08)',
+    pointerEvents: 'none',
+  },
+
+  // Section
+  section: {
+    gap: 12,
+  },
+  sectionLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.textSub,
+    letterSpacing: 1.2,
+    textTransform: 'uppercase',
+  },
+
+  // Frequency pills
+  freqRow: {
+    gap: 10,
+    paddingVertical: 4,
+    paddingHorizontal: 2,
+  },
+  freqPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.border,
+    backgroundColor: C.surface,
+    alignItems: 'center',
+    gap: 3,
+    minWidth: 72,
+  },
+  freqPillActive: {
+    backgroundColor: 'rgba(201,168,76,0.15)',
+    borderColor: C.gold,
+  },
+  freqPillHz: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: C.textSub,
+    letterSpacing: 0.3,
+  },
+  freqPillHzActive: {
+    color: C.goldBright,
+  },
+  freqPillName: {
+    fontSize: 10,
+    color: C.textMuted,
+    fontWeight: '500',
+    letterSpacing: 0.5,
+  },
+  freqPillNameActive: {
+    color: C.gold,
+  },
+
+  // Input
+  input: {
+    backgroundColor: C.surfaceAlt,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: C.border,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    fontSize: 15,
+    color: C.text,
+    fontWeight: '400',
+  },
+
+  // Error
+  errorBox: {
+    backgroundColor: 'rgba(224,82,82,0.1)',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(224,82,82,0.3)',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  errorText: {
+    fontSize: 13,
+    color: C.danger,
+    lineHeight: 18,
+  },
+
+  // Generate button
+  generateBtn: {
+    borderRadius: 16,
+  },
+  generateBtnInner: {
+    backgroundColor: C.gold,
+    borderRadius: 16,
+    paddingVertical: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 54,
+  },
+  generateBtnDisabled: {
+    opacity: 0.5,
+  },
+  generateBtnRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  generateBtnText: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: C.bg,
+    letterSpacing: 0.3,
+  },
+
+  // Now Playing Card
+  nowPlayingCard: {
+    backgroundColor: C.surface,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: C.border,
+    padding: 20,
+    gap: 12,
+    boxShadow: '0 4px 24px rgba(201,168,76,0.12)',
+  },
+  nowPlayingHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  nowPlayingDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: C.playing,
+  },
+  nowPlayingLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: C.gold,
+    letterSpacing: 1.5,
+    textTransform: 'uppercase',
+  },
+  nowPlayingTitle: {
+    fontSize: 17,
+    fontWeight: '600',
+    color: C.text,
+    lineHeight: 24,
+  },
+  nowPlayingFreq: {
+    fontSize: 13,
+    color: C.textSub,
+    fontWeight: '500',
+  },
+
+  // Progress bar
+  progressTrack: {
+    height: 3,
+    backgroundColor: 'rgba(201,168,76,0.15)',
+    borderRadius: 2,
+    overflow: 'hidden',
+  },
+  progressFill: {
+    height: '100%',
+    backgroundColor: C.gold,
+    borderRadius: 2,
+  },
+
+  // Playback controls
+  playbackControls: {
+    flexDirection: 'row',
+    gap: 12,
+    marginTop: 4,
+  },
+  playBtn: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: C.gold,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playBtnIcon: {
+    fontSize: 20,
+    color: C.bg,
+  },
+  stopBtn: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: C.surfaceAlt,
+    borderWidth: 1,
+    borderColor: C.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stopBtnIcon: {
+    fontSize: 18,
+    color: C.textSub,
+  },
+});
