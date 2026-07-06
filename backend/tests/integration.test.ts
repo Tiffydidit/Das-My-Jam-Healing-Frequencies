@@ -6,36 +6,75 @@ describe("API Integration Tests", () => {
   // let authToken: string;
   // let resourceId: string;
 
-  // TODO: Add integration tests here.
-  // Tests run sequentially within describe, so you can chain state between them.
-  //
-  // Example without auth:
-  //
-  // test("Create resource", async () => {
-  //   const res = await api("/api/resources", {
-  //     method: "POST",
-  //     headers: { "Content-Type": "application/json" },
-  //     body: JSON.stringify({ name: "Test" }),
-  //   });
-  //   await expectStatus(res, 201);
-  //   const data = await res.json();
-  //   resourceId = data.id;
-  // });
-  //
-  // Example with auth (cleanup is automatic):
-  //
-  // test("Sign up test user", async () => {
-  //   const { token, user } = await signUpTestUser();
-  //   authToken = token;
-  //   expect(authToken).toBeDefined();
-  // });
-  //
-  // test("Create authenticated resource", async () => {
-  //   const res = await authenticatedApi("/api/resources", authToken, {
-  //     method: "POST",
-  //     headers: { "Content-Type": "application/json" },
-  //     body: JSON.stringify({ name: "Test" }),
-  //   });
-  //   await expectStatus(res, 201);
-  // });
+  describe("Melody Generation", () => {
+    test("Generate melody with valid parameters", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_title: "Ethereal Resonance",
+          base_frequency_hz: 432,
+        }),
+      });
+      await expectStatus(res, 200);
+      const data = await res.json();
+      expect(data.song_title).toBe("Ethereal Resonance");
+      expect(data.base_frequency_hz).toBe(432);
+      expect(data.tempo_bpm).toBeDefined();
+      expect(data.title_display).toBeDefined();
+      expect(Array.isArray(data.notes)).toBe(true);
+    });
+
+    test("Generate melody with different frequency", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_title: "Deep Harmony",
+          base_frequency_hz: 528,
+        }),
+      });
+      await expectStatus(res, 200);
+      const data = await res.json();
+      expect(data.base_frequency_hz).toBe(528);
+      expect(data.notes.length).toBeGreaterThan(0);
+    });
+
+    test("Generate melody missing song_title", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          base_frequency_hz: 432,
+        }),
+      });
+      await expectStatus(res, 400);
+      const data = await res.json();
+      expect(data.error).toBeDefined();
+    });
+
+    test("Generate melody missing base_frequency_hz", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          song_title: "Test Song",
+        }),
+      });
+      await expectStatus(res, 400);
+      const data = await res.json();
+      expect(data.error).toBeDefined();
+    });
+
+    test("Generate melody with empty request body", async () => {
+      const res = await api("/api/melody/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      await expectStatus(res, 400);
+      const data = await res.json();
+      expect(data.error).toBeDefined();
+    });
+  });
 });
