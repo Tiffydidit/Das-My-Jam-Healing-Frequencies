@@ -26,35 +26,76 @@ interface OpenRouterResponse {
   }>;
 }
 
-const SYSTEM_PROMPT = `You are a music theory expert with deep knowledge of popular songs. Given a song title, use your knowledge to accurately reproduce the main recognizable melody hook as semitone intervals.
+interface FinalResponse {
+  song_title: string;
+  base_frequency_hz: number;
+  tempo_bpm: number;
+  title_display: string;
+  section: string;
+  notes: Note[];
+}
 
-Rules:
-- Return ONLY valid JSON, no markdown, no explanation
-- The melody should be the most recognizable hook/chorus (32-64 notes)
-- semitone_offset: integer from -24 to +24 relative to the root note (0)
-- duration_ms: note duration in milliseconds (typical values: 125, 250, 375, 500, 750, 1000)
-- velocity: 0.1 to 1.0 (use 0.8 for most notes, 0.5 for passing notes, 1.0 for accented notes)
-- Include rests as notes with velocity 0.0 and semitone_offset 0
-- tempo_bpm: the song's actual tempo
-- title_display: formatted as "Song Title — {base_frequency_hz} Hz"
-- Be as accurate as possible to the actual melody
+const AI_PROMPT = `You are a music expert with deep knowledge of popular songs. Your task is to transcribe the CHORUS melody of a given song as semitone offsets.
 
-Return this exact JSON structure:
+Instructions:
+- Search your knowledge for the actual chorus melody of this specific song.
+- Return ONLY the chorus — the most recognizable, repeated hook/refrain section.
+- Express the melody as semitone offsets relative to the root note (0 = root, 2 = major 2nd, 4 = major 3rd, 7 = perfect 5th, etc.). Use negative values for notes below the root.
+- Return 32 to 80 notes representing one full pass through the chorus.
+- Each note has: semitone_offset (integer), duration_ms (integer, typical values 200–800ms), velocity (float 0.0–1.0).
+- Be as accurate as possible to the real melody — do not generate random notes.
+- Also return the tempo_bpm of the song.
+
+Respond with valid JSON only, no markdown:
 {
+  "notes": [{"semitone_offset": 0, "duration_ms": 400, "velocity": 0.8}, ...],
   "tempo_bpm": 120,
-  "title_display": "Ring My Bell — 528 Hz",
-  "notes": [
-    {"semitone_offset": 0, "duration_ms": 500, "velocity": 0.8},
-    ...
-  ]
+  "title_display": "{song_title}"
 }`;
+
+/**
+ * Loop notes cyclically and trim to exactly 71000ms total duration.
+ */
+function loopAndTrimNotesToDuration(notes: Note[], targetDurationMs: number): Note[] {
+  if (notes.length === 0) {
+    return [];
+  }
+
+  const result: Note[] = [];
+  let totalDuration = 0;
+
+  while (totalDuration < targetDurationMs) {
+    for (const note of notes) {
+      if (totalDuration >= targetDurationMs) {
+        break;
+      }
+
+      const remainingDuration = targetDurationMs - totalDuration;
+      const noteDuration = Math.min(note.duration_ms, remainingDuration);
+
+      result.push({
+        semitone_offset: note.semitone_offset,
+        duration_ms: noteDuration,
+        velocity: note.velocity,
+      });
+
+      totalDuration += noteDuration;
+
+      if (totalDuration >= targetDurationMs) {
+        break;
+      }
+    }
+  }
+
+  return result;
+}
 
 export function register(app: App, fastify: FastifyInstance) {
   fastify.post(
     '/api/melody/generate',
     {
       schema: {
-        description: 'Generate a melody for a Tibetan singing bowl',
+        description: 'Generate a chorus melody for a Tibetan singing bowl',
         tags: ['melody'],
         body: {
           type: 'object',
@@ -76,6 +117,7 @@ export function register(app: App, fastify: FastifyInstance) {
               base_frequency_hz: { type: 'number' },
               tempo_bpm: { type: 'number' },
               title_display: { type: 'string' },
+              section: { type: 'string' },
               notes: {
                 type: 'array',
                 items: {
@@ -114,7 +156,7 @@ export function register(app: App, fastify: FastifyInstance) {
 
       app.logger.info(
         { song_title, base_frequency_hz },
-        'Generating melody'
+        'Generating chorus melody'
       );
 
       if (!song_title || base_frequency_hz === undefined) {
@@ -129,13 +171,12 @@ export function register(app: App, fastify: FastifyInstance) {
 
       try {
         const userMessage = `Song: "${song_title}"
-Base frequency: ${base_frequency_hz} Hz
 
-Generate the main recognizable melody hook as semitone offsets from the root note. Be accurate to the actual song.`;
+Transcribe the chorus melody of this song as semitone offsets from the root note.`;
 
         app.logger.info(
           { song_title, base_frequency_hz },
-          'Sending request to OpenRouter'
+          'Sending request to OpenRouter for chorus melody'
         );
 
         // Use mock response if API key is not available (for testing)
@@ -143,11 +184,11 @@ Generate the main recognizable melody hook as semitone offsets from the root not
         if (!process.env.OPENROUTER_API_KEY) {
           app.logger.info(
             { song_title, base_frequency_hz },
-            'Using mock melody response (no API key configured)'
+            'Using mock chorus melody response (no API key configured)'
           );
           const mockResponse = {
             tempo_bpm: 120,
-            title_display: `${song_title} — ${base_frequency_hz} Hz`,
+            title_display: song_title,
             notes: [
               { semitone_offset: 0, duration_ms: 500, velocity: 0.8 },
               { semitone_offset: 2, duration_ms: 250, velocity: 0.8 },
@@ -157,6 +198,9 @@ Generate the main recognizable melody hook as semitone offsets from the root not
               { semitone_offset: 9, duration_ms: 250, velocity: 0.8 },
               { semitone_offset: 7, duration_ms: 500, velocity: 0.8 },
               { semitone_offset: 5, duration_ms: 500, velocity: 0.8 },
+              { semitone_offset: 4, duration_ms: 250, velocity: 0.8 },
+              { semitone_offset: 2, duration_ms: 250, velocity: 0.8 },
+              { semitone_offset: 0, duration_ms: 500, velocity: 0.8 },
             ],
           };
           content = JSON.stringify(mockResponse);
@@ -172,7 +216,7 @@ Generate the main recognizable melody hook as semitone offsets from the root not
             body: JSON.stringify({
               model: 'openai/gpt-4o-mini',
               messages: [
-                { role: 'system', content: SYSTEM_PROMPT },
+                { role: 'system', content: AI_PROMPT },
                 { role: 'user', content: userMessage },
               ],
               response_format: { type: 'json_object' },
@@ -209,17 +253,26 @@ Generate the main recognizable melody hook as semitone offsets from the root not
           });
         }
 
-        const responseBody = {
+        // Loop and trim notes to exactly 71000ms
+        const loopedNotes = loopAndTrimNotesToDuration(melodyData.notes, 71000);
+
+        app.logger.info(
+          { songTitle: song_title, originalNotesCount: melodyData.notes.length, loopedNotesCount: loopedNotes.length },
+          'Chorus melody looped and trimmed'
+        );
+
+        const responseBody: FinalResponse = {
           song_title,
           base_frequency_hz,
           tempo_bpm: melodyData.tempo_bpm,
-          title_display: melodyData.title_display,
-          notes: melodyData.notes,
+          title_display: `${melodyData.title_display} — Chorus`,
+          section: 'chorus',
+          notes: loopedNotes,
         };
 
         app.logger.info(
-          { songTitle: song_title, notesCount: melodyData.notes.length },
-          'Melody generated successfully'
+          { songTitle: song_title, section: 'chorus', finalNotesCount: loopedNotes.length },
+          'Chorus melody generated successfully'
         );
 
         reply.status(200).send(responseBody);
@@ -227,7 +280,7 @@ Generate the main recognizable melody hook as semitone offsets from the root not
         const errorMessage = error instanceof Error ? error.message : String(error);
         app.logger.error(
           { err: error, errorMessage, song_title: request.body.song_title, base_frequency_hz: request.body.base_frequency_hz },
-          'Failed to generate melody'
+          'Failed to generate chorus melody'
         );
         return reply.status(500).send({
           error: errorMessage,
