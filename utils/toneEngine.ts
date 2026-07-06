@@ -22,25 +22,64 @@ function generatePCMSamples(
   const numSamples = Math.floor((sampleRate * durationMs) / 1000);
   const samples = new Float32Array(new ArrayBuffer(numSamples * 4));
   const amplitude = Math.min(velocity, 1.0);
-  // Legato: 30ms attack, no release — next note's attack covers the transition
-  const attackSamples = Math.min(numSamples * 0.15, Math.floor(sampleRate * 0.03));
+
+  // Attack: 30ms smooth cosine fade-in
+  const attackSamples = Math.floor(sampleRate * 0.03);
+  // 5-second fade-out
+  const releaseSamples = Math.min(numSamples, Math.floor(sampleRate * 5.0));
+
+  // Vibrato parameters
+  const vibratoDepth = 0.003;
+  const vibratoRate = 5.5; // Hz
+
+  // Tremolo parameters
+  const tremoloDepth = 0.04;
+  const tremoloRate = 4.2; // Hz
+
+  // Bowl harmonics: [multiplier, weight]
+  const harmonics: [number, number][] = [
+    [1.0, 0.6],
+    [2.756, 0.25],
+    [5.404, 0.1],
+    [8.933, 0.05],
+  ];
+
+  // Per-harmonic phase accumulators
+  const phases = new Float32Array(harmonics.length);
 
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
+
+    // Attack envelope: smooth cosine fade-in
     let env = 1.0;
     if (i < attackSamples) {
-      env = i / attackSamples;
+      env = 0.5 * (1 - Math.cos(Math.PI * i / attackSamples));
     }
-    // No release envelope — sustain at full amplitude until end
 
-    // Bowl-like timbre with harmonics
-    samples[i] =
-      (Math.sin(2 * Math.PI * frequencyHz * t) * 0.6 +
-        Math.sin(2 * Math.PI * frequencyHz * 2.756 * t) * 0.25 +
-        Math.sin(2 * Math.PI * frequencyHz * 5.404 * t) * 0.1 +
-        Math.sin(2 * Math.PI * frequencyHz * 8.933 * t) * 0.05) *
-      env *
-      amplitude;
+    // 5-second cosine fade-out over last releaseSamples
+    if (i > numSamples - releaseSamples) {
+      env *= 0.5 * (1 + Math.cos(Math.PI * (1 - (numSamples - i) / releaseSamples)));
+    }
+
+    // Tremolo
+    const tremolo = 1 - tremoloDepth * 0.5 + tremoloDepth * 0.5 * Math.sin(2 * Math.PI * tremoloRate * t);
+    env *= tremolo;
+
+    // Analog noise floor
+    const noise = (Math.random() * 2 - 1) * 0.008;
+
+    // Accumulate harmonics with per-harmonic vibrato phase
+    let sample = noise;
+    for (let h = 0; h < harmonics.length; h++) {
+      const [mult, weight] = harmonics[h];
+      const freq = frequencyHz * mult;
+      // Vibrato: modulate instantaneous phase increment
+      const phaseIncrement = (2 * Math.PI * freq / sampleRate) * (1 + vibratoDepth * Math.sin(2 * Math.PI * vibratoRate * t));
+      phases[h] += phaseIncrement;
+      sample += Math.sin(phases[h]) * weight;
+    }
+
+    samples[i] = sample * env * amplitude;
   }
   return samples;
 }
@@ -182,7 +221,7 @@ export interface PlaybackController {
   stop: () => void;
 }
 
-// Play a sequence of prepared notes sequentially
+// Play a sequence of prepared notes sequentially with maximum legato overlap
 export function playMelodySequence(
   notes: PreparedNote[],
   onNoteIndex: (index: number) => void,
@@ -193,31 +232,43 @@ export function playMelodySequence(
   let stopped = false;
   const timeouts: ReturnType<typeof setTimeout>[] = [];
 
+  // 4.8-second legato overlap — notes melt into each other like singing bowls
+  const LEGATO_OVERLAP_MS = 4800;
+
   if (Platform.OS === 'web') {
     const ctx = getAudioContext();
     const sources: AudioBufferSourceNode[] = [];
     let cumulativeMs = 0;
-    const LEGATO_OVERLAP_MS = 80;
 
     for (let i = 0; i < notes.length; i++) {
       const note = notes[i];
       if (note.platform !== 'web') continue;
-      // Legato: start 80ms before previous note ends (clamp first note to 0)
+      // Legato: start 4.8s before previous note ends (clamp first note to 0)
       const startMs = Math.max(0, cumulativeMs - (i === 0 ? 0 : LEGATO_OVERLAP_MS));
       cumulativeMs += note.duration_ms;
       const capturedBuffer = note.audioBuffer;
+      const capturedDurationMs = note.duration_ms;
 
       const t = setTimeout(() => {
         if (stopped) return;
-        console.log('[ToneEngine] Playing note (web)', { index: i, startMs, duration_ms: note.duration_ms });
+        console.log('[ToneEngine] Playing note (web)', { index: i, startMs, duration_ms: capturedDurationMs });
         onNoteIndex(i);
         const source = ctx.createBufferSource();
         source.buffer = capturedBuffer;
-        // Legato attack: gain ramp from 0 → 1 over 30ms via GainNode
+
+        // Soft onset: gain ramp from 0 → 1 over 50ms
         const gainNode = ctx.createGain();
         const now = ctx.currentTime;
         gainNode.gain.setValueAtTime(0, now);
-        gainNode.gain.linearRampToValueAtTime(1.0, now + 0.03);
+        gainNode.gain.linearRampToValueAtTime(1.0, now + 0.05);
+
+        // 5-second gain fade-out at the end (Web Audio path, independent of PCM envelope)
+        const noteDurationSec = capturedDurationMs / 1000;
+        if (noteDurationSec > 5.1) {
+          gainNode.gain.setValueAtTime(1.0, now + noteDurationSec - 5.0);
+          gainNode.gain.linearRampToValueAtTime(0.0, now + noteDurationSec);
+        }
+
         source.connect(gainNode);
         gainNode.connect(ctx.destination);
         source.start();
@@ -249,22 +300,22 @@ export function playMelodySequence(
       },
     };
   } else {
-    // Native path — dynamic import players
+    // Native path — PCM buffer already has 5-second fade-out baked in
     const players: { remove: () => void }[] = [];
     let cumulativeMs = 0;
-    const LEGATO_OVERLAP_MS = 80;
 
     for (let i = 0; i < notes.length; i++) {
       const note = notes[i];
       if (note.platform !== 'native') continue;
-      // Legato: start 80ms before previous note ends (clamp first note to 0)
+      // Legato: start 4.8s before previous note ends (clamp first note to 0)
       const startMs = Math.max(0, cumulativeMs - (i === 0 ? 0 : LEGATO_OVERLAP_MS));
       cumulativeMs += note.duration_ms;
       const capturedUri = note.fileUri;
+      const capturedDurationMs = note.duration_ms;
 
       const t = setTimeout(async () => {
         if (stopped) return;
-        console.log('[ToneEngine] Playing note (native)', { index: i, startMs, fileUri: capturedUri, duration_ms: note.duration_ms });
+        console.log('[ToneEngine] Playing note (native)', { index: i, startMs, fileUri: capturedUri, duration_ms: capturedDurationMs });
         onNoteIndex(i);
         try {
           const { createAudioPlayer } = await import('expo-audio');
