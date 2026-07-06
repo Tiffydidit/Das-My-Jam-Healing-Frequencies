@@ -13,7 +13,6 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import * as Clipboard from 'expo-clipboard';
 import {
   prepareMelodyNotes,
   playMelodySequence,
@@ -471,18 +470,6 @@ export default function HomeScreen() {
     }
   }, [selectedFreq, playbackController, preparedNotes, resetCountdown]);
 
-  const handlePasteUrl = useCallback(async () => {
-    console.log('[UI] Paste button pressed');
-    try {
-      const text = await Clipboard.getStringAsync();
-      console.log('[UI] Clipboard content retrieved', { length: text.length });
-      setYoutubeUrl(text);
-      if (error) setError(null);
-    } catch (err) {
-      console.warn('[UI] Clipboard read failed', err);
-    }
-  }, [error]);
-
   const handleGenerate = useCallback(async () => {
     const trimmedUrl = youtubeUrl.trim();
     if (!trimmedUrl) {
@@ -702,27 +689,22 @@ export default function HomeScreen() {
         {/* YouTube URL Input */}
         <View style={styles.section}>
           <Text style={styles.sectionLabel}>YouTube Song URL</Text>
-          <View style={styles.urlInputRow}>
-            <TextInput
-              style={styles.urlInput}
-              value={youtubeUrl}
-              onChangeText={(text) => {
-                setYoutubeUrl(text);
-                if (error) setError(null);
-              }}
-              placeholder="Paste YouTube URL — e.g. youtube.com/watch?v=..."
-              placeholderTextColor={C.textMuted}
-              keyboardType="url"
-              autoCapitalize="none"
-              autoCorrect={false}
-              returnKeyType="done"
-              onSubmitEditing={handleGenerate}
-              editable={!isLoading}
-            />
-            <Pressable onPress={handlePasteUrl} style={styles.pasteBtn} disabled={isLoading}>
-              <Text style={styles.pasteBtnText}>Paste</Text>
-            </Pressable>
-          </View>
+          <TextInput
+            style={styles.urlInput}
+            value={youtubeUrl}
+            onChangeText={(text) => {
+              setYoutubeUrl(text);
+              if (error) setError(null);
+            }}
+            placeholder="Paste YouTube URL — e.g. youtube.com/watch?v=..."
+            placeholderTextColor={C.textMuted}
+            keyboardType="url"
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="done"
+            onSubmitEditing={handleGenerate}
+            editable={!isLoading}
+          />
           <Text style={styles.urlHelperText}>
             The song title will be extracted from the URL — no audio is downloaded
           </Text>
@@ -1013,14 +995,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.3,
   },
 
-  // URL Input row
-  urlInputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
   urlInput: {
-    flex: 1,
     backgroundColor: C.surfaceAlt,
     borderRadius: 14,
     borderWidth: 1,
@@ -1030,21 +1005,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: C.text,
     fontWeight: '400',
-  },
-  pasteBtn: {
-    height: 44,
-    paddingHorizontal: 16,
-    borderRadius: 22,
-    borderWidth: 1.5,
-    borderColor: C.gold,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  pasteBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: C.gold,
-    letterSpacing: 0.3,
   },
   urlHelperText: {
     fontSize: 12,
