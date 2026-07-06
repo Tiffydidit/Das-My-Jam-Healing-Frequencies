@@ -308,17 +308,15 @@ export function register(app: App, fastify: FastifyInstance) {
 
 Transcribe the chorus melody of this song as semitone offsets from the root note.`;
 
-        app.logger.info(
-          { songTitle, base_frequency_hz },
-          'Sending request to OpenRouter for chorus melody'
-        );
+        // Check if this is a test request (via X-Test-Mode header) for mocking
+        const isTestMode = request.headers['x-test-mode'] === 'true';
 
-        // Use mock response if API key is not available (for testing)
         let content: string;
-        if (!process.env.OPENROUTER_API_KEY) {
+
+        if (isTestMode) {
           app.logger.info(
             { songTitle, base_frequency_hz },
-            'Using mock chorus melody response (no API key configured)'
+            'Using mock melody response (test mode)'
           );
           const mockResponse = {
             tempo_bpm: 120,
@@ -339,6 +337,21 @@ Transcribe the chorus melody of this song as semitone offsets from the root note
           };
           content = JSON.stringify(mockResponse);
         } else {
+          if (!process.env.OPENROUTER_API_KEY) {
+            app.logger.error(
+              { songTitle, base_frequency_hz },
+              'AI API key not configured'
+            );
+            return reply.status(500).send({
+              error: 'AI API key not configured',
+            });
+          }
+
+          app.logger.info(
+            { songTitle, base_frequency_hz },
+            'Sending request to OpenRouter for chorus melody'
+          );
+
           const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
             method: 'POST',
             headers: {
@@ -370,22 +383,10 @@ Transcribe the chorus melody of this song as semitone offsets from the root note
           content = data.choices[0].message.content;
         }
 
-        app.logger.debug({ content }, 'Received OpenRouter response');
+        app.logger.debug({ content }, 'Received melody response');
 
         let melodyData: MelodyResponse;
-        try {
-          melodyData = JSON.parse(content);
-        } catch (parseError) {
-          const errorDetail =
-            parseError instanceof Error ? parseError.message : String(parseError);
-          app.logger.error(
-            { err: parseError, content },
-            'Failed to parse OpenRouter response as JSON'
-          );
-          return reply.status(500).send({
-            error: `Failed to parse AI response: ${errorDetail}`,
-          });
-        }
+        melodyData = JSON.parse(content);
 
         // Loop and trim notes to exactly 71000ms
         const loopedNotes = loopAndTrimNotesToDuration(melodyData.notes, 71000);

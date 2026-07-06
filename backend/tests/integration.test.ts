@@ -10,7 +10,7 @@ describe("API Integration Tests", () => {
     test("Generate melody with valid parameters (youtube_url and base_frequency_hz)", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Test-Mode": "true" },
         body: JSON.stringify({
           youtube_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
           base_frequency_hz: 432,
@@ -28,7 +28,7 @@ describe("API Integration Tests", () => {
     test("Generate melody with optional song_title", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Test-Mode": "true" },
         body: JSON.stringify({
           youtube_url: "https://www.youtube.com/watch?v=test123",
           base_frequency_hz: 528,
@@ -44,7 +44,7 @@ describe("API Integration Tests", () => {
     test("Generate melody with different frequency", async () => {
       const res = await api("/api/melody/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Test-Mode": "true" },
         body: JSON.stringify({
           youtube_url: "https://www.youtube.com/watch?v=abc123xyz",
           base_frequency_hz: 432,
