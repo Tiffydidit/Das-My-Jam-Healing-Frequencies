@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   StyleSheet,
   Platform,
+  Alert,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
@@ -19,6 +20,7 @@ import {
   PreparedNote,
   PlaybackController,
 } from '@/utils/toneEngine';
+import { getCachedMelody, setCachedMelody, clearMelodyCache } from '@/utils/melodyCache';
 
 // ─── Colors ──────────────────────────────────────────────────────────────────
 const C = {
@@ -288,6 +290,8 @@ export default function HomeScreen() {
   const [nowPlayingTitle, setNowPlayingTitle] = useState('');
   const [preparedNotes, setPreparedNotes] = useState<PreparedNote[] | null>(null);
   const [playbackController, setPlaybackController] = useState<PlaybackController | null>(null);
+  const [cacheCleared, setCacheCleared] = useState(false);
+  const cacheClearedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const progress = totalNotes > 0 ? currentNoteIndex / totalNotes : 0;
 
@@ -332,6 +336,22 @@ export default function HomeScreen() {
     }
   }, [isPlaying, preparedNotes, handleStop]);
 
+  const handleClearCache = useCallback(async () => {
+    console.log('[UI] Clear Cache button pressed');
+    if (Platform.OS === 'ios') {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    }
+    try {
+      await clearMelodyCache();
+      if (cacheClearedTimer.current) clearTimeout(cacheClearedTimer.current);
+      setCacheCleared(true);
+      cacheClearedTimer.current = setTimeout(() => setCacheCleared(false), 2500);
+    } catch (err) {
+      Alert.alert('Error', 'Failed to clear cache.');
+      console.error('[UI] Clear cache error', err);
+    }
+  }, []);
+
   const handleGenerate = useCallback(async () => {
     if (!songTitle.trim()) {
       setError('Please enter a song title first.');
@@ -363,44 +383,66 @@ export default function HomeScreen() {
     setNowPlayingTitle('');
 
     try {
-      console.log('[Network] POST /api/melody/generate', {
-        song_title: songTitle.trim(),
-        base_frequency_hz: selectedFreq.hz,
-      });
+      // Check cache first
+      const cached = await getCachedMelody(songTitle.trim(), selectedFreq.hz);
+      let rawNotes = cached;
 
-      const response = await fetch(`${API_BASE}/api/melody/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      if (cached) {
+        console.log(`[UI] Cache hit for "${songTitle.trim()}" at ${selectedFreq.hz}Hz — skipping API call`);
+        setIsGenerating(false);
+      } else {
+        console.log('[Network] POST /api/melody/generate', {
           song_title: songTitle.trim(),
           base_frequency_hz: selectedFreq.hz,
-        }),
-      });
+        });
 
-      if (!response.ok) {
-        const errText = await response.text();
-        console.warn('[Network] /api/melody/generate failed', { status: response.status, body: errText });
-        throw new Error(`Server error (${response.status}): ${errText.slice(0, 120)}`);
+        const response = await fetch(`${API_BASE}/api/melody/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            song_title: songTitle.trim(),
+            base_frequency_hz: selectedFreq.hz,
+          }),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text();
+          console.warn('[Network] /api/melody/generate failed', { status: response.status, body: errText });
+          throw new Error(`Server error (${response.status}): ${errText.slice(0, 120)}`);
+        }
+
+        const data = await response.json();
+        console.log('[Network] /api/melody/generate success', {
+          noteCount: data.notes?.length,
+          tempo_bpm: data.tempo_bpm,
+          title_display: data.title_display,
+        });
+
+        if (!data.notes || !Array.isArray(data.notes) || data.notes.length === 0) {
+          throw new Error('No melody notes returned from server.');
+        }
+
+        rawNotes = data.notes;
+        setIsGenerating(false);
+
+        // Save to cache
+        await setCachedMelody(songTitle.trim(), selectedFreq.hz, data.notes);
+
+        setNowPlayingTitle(data.title_display || songTitle.trim());
       }
 
-      const data = await response.json();
-      console.log('[Network] /api/melody/generate success', {
-        noteCount: data.notes?.length,
-        tempo_bpm: data.tempo_bpm,
-        title_display: data.title_display,
-      });
+      if (!rawNotes) throw new Error('No melody notes available.');
 
-      if (!data.notes || !Array.isArray(data.notes) || data.notes.length === 0) {
-        throw new Error('No melody notes returned from server.');
+      if (!nowPlayingTitle && !cached) {
+        // title already set above for API path
+      } else if (cached) {
+        setNowPlayingTitle(songTitle.trim());
       }
 
-      setIsGenerating(false);
       setIsPreparingAudio(true);
-
-      const notes = await prepareMelodyNotes(data.notes, selectedFreq.hz);
+      const notes = await prepareMelodyNotes(rawNotes, selectedFreq.hz);
       setTotalNotes(notes.length);
       setPreparedNotes(notes);
-      setNowPlayingTitle(data.title_display || songTitle.trim());
       setIsPreparingAudio(false);
 
       // Auto-play
@@ -423,7 +465,7 @@ export default function HomeScreen() {
       const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.';
       setError(message);
     }
-  }, [songTitle, selectedFreq, playbackController, preparedNotes]);
+  }, [songTitle, selectedFreq, playbackController, preparedNotes, nowPlayingTitle]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -432,6 +474,7 @@ export default function HomeScreen() {
       if (preparedNotes) {
         cleanupNoteFiles(preparedNotes).catch(() => {});
       }
+      if (cacheClearedTimer.current) clearTimeout(cacheClearedTimer.current);
     };
   }, []);
 
@@ -563,6 +606,18 @@ export default function HomeScreen() {
             </View>
           </View>
         )}
+
+        {/* Clear Cache */}
+        <View style={styles.clearCacheRow}>
+          <AnimatedPressable onPress={handleClearCache} scaleValue={0.95}>
+            <View style={styles.clearCacheBtn}>
+              <Text style={styles.clearCacheBtnText}>Clear Melody Cache</Text>
+            </View>
+          </AnimatedPressable>
+          {cacheCleared && (
+            <Text style={styles.cacheClearedText}>Cache cleared</Text>
+          )}
+        </View>
       </ScrollView>
     </View>
   );
@@ -897,5 +952,29 @@ const styles = StyleSheet.create({
   stopBtnIcon: {
     fontSize: 18,
     color: C.textSub,
+  },
+
+  // Clear Cache
+  clearCacheRow: {
+    alignItems: 'center',
+    gap: 8,
+  },
+  clearCacheBtn: {
+    borderWidth: 1,
+    borderColor: 'rgba(201,168,76,0.35)',
+    borderRadius: 10,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+  },
+  clearCacheBtnText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: 'rgba(201,168,76,0.6)',
+    letterSpacing: 0.8,
+  },
+  cacheClearedText: {
+    fontSize: 11,
+    color: 'rgba(201,168,76,0.5)',
+    letterSpacing: 0.5,
   },
 });
