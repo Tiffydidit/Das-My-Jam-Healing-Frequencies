@@ -12,8 +12,9 @@ export function semitoneToFrequency(baseHz: number, semitoneOffset: number): num
 }
 
 // ─── Shared PCM generator — Tibetan singing bowl synthesis ───────────────────
+// Still used by the native path (WAV file generation).
 
-function generatePCMSamples(
+export function generatePCMSamples(
   frequencyHz: number,
   durationMs: number,
   velocity: number,
@@ -89,7 +90,7 @@ function generatePCMSamples(
   return samples;
 }
 
-// ─── Web Audio API path ───────────────────────────────────────────────────────
+// ─── Web Audio API context ────────────────────────────────────────────────────
 
 let _audioCtx: AudioContext | null = null;
 
@@ -112,7 +113,7 @@ async function getNativeModules() {
   return { FileSystem, createAudioPlayer };
 }
 
-function pcmToWavBase64(samples: Float32Array, sampleRate: number): string {
+export function pcmToWavBase64(samples: Float32Array, sampleRate: number): string {
   const numSamples = samples.length;
   const buffer = new ArrayBuffer(44 + numSamples * 2);
   const view = new DataView(buffer);
@@ -154,33 +155,29 @@ function pcmToWavBase64(samples: Float32Array, sampleRate: number): string {
 // ─── PreparedNote discriminated union ────────────────────────────────────────
 
 export type PreparedNote =
-  | { platform: 'web'; audioBuffer: AudioBuffer; duration_ms: number; velocity: number }
+  | { platform: 'web'; note: MelodyNote; baseFrequencyHz: number; duration_ms: number; velocity: number }
   | { platform: 'native'; fileUri: string; duration_ms: number; velocity: number };
 
-// Pre-generate all note audio for a melody (platform-aware)
+// Prepare all notes for playback (platform-aware).
+// Web: instant pass-through — no PCM generation, synthesis happens in real-time.
+// Native: generates WAV files to disk.
 export async function prepareMelodyNotes(
   notes: MelodyNote[],
   baseFrequencyHz: number
 ): Promise<PreparedNote[]> {
-  console.log('[ToneEngine] Preparing melody notes', { noteCount: notes.length, baseFrequencyHz });
+  console.log('[ToneEngine] prepareMelodyNotes called', { noteCount: notes.length, baseFrequencyHz });
 
   if (Platform.OS === 'web') {
-    const ctx = getAudioContext();
-    const sampleRate = ctx.sampleRate; // matches AudioContext — no resampling
-    console.log('[ToneEngine] Using AudioContext sampleRate (web)', { sampleRate });
-    const prepared: PreparedNote[] = notes.map((note) => {
-      const freq = semitoneToFrequency(baseFrequencyHz, note.semitone_offset);
-      const samples = generatePCMSamples(freq, note.duration_ms, note.velocity, sampleRate);
-      const audioBuffer = ctx.createBuffer(1, samples.length, sampleRate);
-      audioBuffer.copyToChannel(samples, 0);
-      return {
-        platform: 'web' as const,
-        audioBuffer,
-        duration_ms: note.duration_ms,
-        velocity: note.velocity,
-      };
-    });
-    console.log('[ToneEngine] All notes prepared (web)', { count: prepared.length });
+    // No PCM generation — synthesis happens in real-time during playback via
+    // OscillatorNode graph. This is O(1) memory and zero blocking time.
+    const prepared: PreparedNote[] = notes.map(note => ({
+      platform: 'web' as const,
+      note,
+      baseFrequencyHz,
+      duration_ms: note.duration_ms,
+      velocity: note.velocity,
+    }));
+    console.log('[ToneEngine] prepareMelodyNotes complete (web, no-op pass-through)', { count: prepared.length });
     return prepared;
   } else {
     const sampleRate = 44100; // native hardware expects 44100 Hz minimum for clean playback
@@ -204,14 +201,14 @@ export async function prepareMelodyNotes(
         velocity: note.velocity,
       });
     }
-    console.log('[ToneEngine] All notes prepared (native)', { count: prepared.length });
+    console.log('[ToneEngine] prepareMelodyNotes complete (native)', { count: prepared.length });
     return prepared;
   }
 }
 
 // Cleanup temp WAV files (native only)
 export async function cleanupNoteFiles(notes: PreparedNote[]): Promise<void> {
-  if (Platform.OS === 'web') return;
+  if (Platform.OS === 'web') return; // no files on web
   const { FileSystem } = await getNativeModules();
   for (const note of notes) {
     if (note.platform === 'native') {
@@ -232,81 +229,125 @@ export interface PlaybackController {
 const CROSSFADE_MS = 4800;
 const CROSSFADE_SEC = CROSSFADE_MS / 1000;
 
+// Singing bowl inharmonic partials: [frequency multiplier, amplitude weight]
+const PARTIALS: [number, number][] = [
+  [1.0,   0.60],
+  [2.756, 0.22],
+  [5.404, 0.10],
+  [8.933, 0.05],
+  [14.27, 0.03],
+];
+
 // Play a sequence of prepared notes with singing bowl legato crossfade
 export function playMelodySequence(
   notes: PreparedNote[],
   onNoteIndex: (index: number) => void,
   onComplete: () => void
 ): PlaybackController {
-  console.log('[ToneEngine] Starting melody playback', { noteCount: notes.length });
+  console.log('[ToneEngine] playMelodySequence called', { noteCount: notes.length });
 
   let stopped = false;
 
   if (Platform.OS === 'web') {
-    // ── Web path: precision scheduling via ctx.currentTime ──────────────────
+    // ── Web path: real-time OscillatorNode graph synthesis ──────────────────
+    // No AudioBuffers — each note is synthesised directly in the Web Audio graph
+    // scheduled at ctx.currentTime. Zero pre-baking, zero extra memory.
     const ctx = getAudioContext();
-    const sources: AudioBufferSourceNode[] = [];
+    const oscillators: OscillatorNode[] = [];
     const trackingIntervalRef: { current: ReturnType<typeof setInterval> | null } = { current: null };
     const completionTimerRef: { current: ReturnType<typeof setTimeout> | null } = { current: null };
 
-    // Schedule everything inside an async IIFE so we can await resume before
-    // reading ctx.currentTime — otherwise it stays frozen at 0 while suspended
-    // and all sources get scheduled in the past and are silently dropped.
     (async () => {
       if (ctx.state === 'suspended') {
         console.log('[ToneEngine] Awaiting AudioContext resume...');
         await ctx.resume();
         console.log('[ToneEngine] AudioContext resumed, state:', ctx.state);
       }
-      if (stopped) return; // user stopped before resume completed
+      if (stopped) return;
 
-      // Build schedule: { startTimeSec, index } for onNoteIndex tracking
       const schedule: { startTimeSec: number; index: number; fired: boolean }[] = [];
 
       let scheduledOffsetSec = 0;
-      const baseTime = ctx.currentTime + 0.1; // lead-in after resume
+      const baseTime = ctx.currentTime + 0.1; // small lead-in after resume
 
       for (let i = 0; i < notes.length; i++) {
         const note = notes[i];
         if (note.platform !== 'web') continue;
 
-        const startTimeSec = baseTime + scheduledOffsetSec;
+        const freq = semitoneToFrequency(note.baseFrequencyHz, note.note.semitone_offset);
         const durationSec = note.duration_ms / 1000;
         const velocity = Math.min(note.velocity, 1.0);
+        const startTime = baseTime + scheduledOffsetSec;
+        const endTime = startTime + durationSec;
 
-        // Schedule audio with sample-accurate Web Audio API timing
-        const source = ctx.createBufferSource();
-        source.buffer = note.audioBuffer;
+        // Envelope timings matching the PCM bowl synthesis
+        const attackDur = Math.min(5.0, durationSec * 0.45);
+        const releaseDur = Math.min(5.0, durationSec);
+        const releaseStart = endTime - releaseDur;
 
-        const gainNode = ctx.createGain();
-        // 5s attack matching PCM envelope
-        gainNode.gain.setValueAtTime(0, startTimeSec);
-        gainNode.gain.linearRampToValueAtTime(velocity, startTimeSec + 5.0);
-        // 5s release at end (only if note is long enough)
-        if (durationSec > 5.1) {
-          gainNode.gain.setValueAtTime(velocity, startTimeSec + durationSec - 5.0);
-          gainNode.gain.linearRampToValueAtTime(0, startTimeSec + durationSec);
+        // ── Master gain node (envelope) ──────────────────────────────────────
+        const masterGain = ctx.createGain();
+        masterGain.gain.setValueAtTime(0, startTime);
+        masterGain.gain.linearRampToValueAtTime(velocity, startTime + attackDur);
+        if (durationSec > releaseDur + attackDur) {
+          masterGain.gain.setValueAtTime(velocity, releaseStart);
+        }
+        masterGain.gain.linearRampToValueAtTime(0, endTime);
+        masterGain.connect(ctx.destination);
+
+        // ── Tremolo LFO (4.2 Hz, depth 0.04) ────────────────────────────────
+        const tremoloLFO = ctx.createOscillator();
+        tremoloLFO.type = 'sine';
+        tremoloLFO.frequency.value = 4.2;
+        const tremoloGain = ctx.createGain();
+        tremoloGain.gain.value = 0.04;
+        tremoloLFO.connect(tremoloGain);
+        tremoloGain.connect(masterGain.gain); // modulate master gain amplitude
+        tremoloLFO.start(startTime);
+        tremoloLFO.stop(endTime + 0.1);
+        oscillators.push(tremoloLFO);
+
+        // ── One oscillator per inharmonic partial ────────────────────────────
+        for (const [mult, weight] of PARTIALS) {
+          const partialFreq = freq * mult;
+
+          const osc = ctx.createOscillator();
+          osc.type = 'sine';
+          osc.frequency.value = partialFreq;
+
+          // Vibrato LFO per partial (5.5 Hz, depth = partialFreq * 0.003)
+          const vibratoLFO = ctx.createOscillator();
+          vibratoLFO.type = 'sine';
+          vibratoLFO.frequency.value = 5.5;
+          const vibratoGain = ctx.createGain();
+          vibratoGain.gain.value = partialFreq * 0.003;
+          vibratoLFO.connect(vibratoGain);
+          vibratoGain.connect(osc.frequency); // modulate oscillator pitch
+
+          const partialGain = ctx.createGain();
+          partialGain.gain.value = weight;
+          osc.connect(partialGain);
+          partialGain.connect(masterGain);
+
+          osc.start(startTime);
+          osc.stop(endTime + 0.1);
+          vibratoLFO.start(startTime);
+          vibratoLFO.stop(endTime + 0.1);
+
+          oscillators.push(osc, vibratoLFO);
         }
 
-        source.connect(gainNode);
-        gainNode.connect(ctx.destination);
+        schedule.push({ startTimeSec: startTime, index: i, fired: false });
 
-        source.start(startTimeSec);
-        source.stop(startTimeSec + durationSec + 0.2);
-        sources.push(source);
-
-        schedule.push({ startTimeSec, index: i, fired: false });
-
-        console.log('[ToneEngine] Scheduled note (web)', {
+        console.log('[ToneEngine] Scheduled note (web oscillator)', {
           index: i,
-          startTimeSec: startTimeSec.toFixed(3),
+          freq: freq.toFixed(2),
+          startTime: startTime.toFixed(3),
           durationSec: durationSec.toFixed(3),
         });
 
-        // Advance: full duration minus crossfade window (clamp for short notes)
-        const advance = durationSec > CROSSFADE_SEC
-          ? durationSec - CROSSFADE_SEC
-          : durationSec * 0.5;
+        // Advance with 4800ms crossfade overlap
+        const advance = durationSec > CROSSFADE_SEC ? durationSec - CROSSFADE_SEC : durationSec * 0.5;
         scheduledOffsetSec += advance;
       }
 
@@ -349,8 +390,8 @@ export function playMelodySequence(
         stopped = true;
         if (trackingIntervalRef.current) clearInterval(trackingIntervalRef.current);
         if (completionTimerRef.current) clearTimeout(completionTimerRef.current);
-        sources.forEach((s) => {
-          try { s.stop(); } catch { /* already stopped */ }
+        oscillators.forEach((osc) => {
+          try { osc.stop(); } catch { /* already stopped */ }
         });
       },
     };
