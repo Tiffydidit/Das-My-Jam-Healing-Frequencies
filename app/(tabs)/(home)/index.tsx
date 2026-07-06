@@ -460,7 +460,7 @@ export default function HomeScreen() {
 
         {/* Frequency Selector */}
         <View style={styles.section}>
-          <Text style={styles.sectionLabel}>Healing Frequency</Text>
+          <Text style={styles.sectionLabel}>Healing Frequencies</Text>
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -527,7 +527,7 @@ export default function HomeScreen() {
                 <Text style={styles.generateBtnText}>{loadingLabel}</Text>
               </View>
             ) : (
-              <Text style={styles.generateBtnText}>Generate Melody</Text>
+              <Text style={styles.generateBtnText}>Generate Frequency</Text>
             )}
           </View>
         </AnimatedPressable>
