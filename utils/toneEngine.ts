@@ -23,30 +23,39 @@ function generatePCMSamples(
   const samples = new Float32Array(new ArrayBuffer(numSamples * 4));
   const amplitude = Math.min(velocity, 1.0);
 
-  // Violin: short 80ms bow-attack, quick 120ms release
+  // Violin: 80ms bow-attack, 120ms release
   const attackSamples = Math.min(Math.floor(sampleRate * 0.08), Math.floor(numSamples * 0.45));
   const releaseSamples = Math.min(Math.floor(sampleRate * 0.12), Math.floor(numSamples * 0.45));
+  const releaseStart = numSamples - releaseSamples;
 
-  // Vibrato — expressive violin vibrato
+  // Vibrato — delayed onset: no vibrato in first 150ms, ramp up over 200ms
   const vibratoDepth = 0.006;
   const vibratoRate = 5.2; // Hz
+  const vibratoOnset = 0.15; // seconds before vibrato starts
+  const vibratoRamp = 0.20;  // seconds to ramp to full depth
 
   // Tremolo — subtle bow pressure variation
   const tremoloDepth = 0.02;
   const tremoloRate = 3.8; // Hz
 
-  // Violin harmonics: rich odd+even series like a bowed string
+  // Violin harmonics: sawtooth-like bowed-string series
   const harmonics: [number, number][] = [
-    [1.0, 0.50],
-    [2.0, 0.25],
-    [3.0, 0.12],
-    [4.0, 0.07],
-    [5.0, 0.04],
-    [6.0, 0.02],
+    [1.0, 0.55], // fundamental — strong
+    [2.0, 0.20], // octave
+    [3.0, 0.10], // fifth above octave
+    [4.0, 0.07], // two octaves
+    [5.0, 0.05], // major third above two octaves
+    [6.0, 0.03], // — weights sum to 1.0
   ];
 
   // Per-harmonic phase accumulators
   const phases = new Float32Array(harmonics.length);
+
+  // Bow noise: filtered noise burst at onset (first 60ms)
+  const bowNoiseSamples = Math.floor(sampleRate * 0.06);
+
+  // Pink noise state
+  let prevNoise = 0;
 
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
@@ -58,25 +67,46 @@ function generatePCMSamples(
     }
 
     // Release envelope: 120ms cosine fade-out at end
-    const releaseStart = numSamples - releaseSamples;
     if (i >= releaseStart) {
       const releaseProgress = (i - releaseStart) / releaseSamples;
       env *= 0.5 * (1 + Math.cos(Math.PI * releaseProgress));
+    }
+
+    // Swell: slight bow pressure increase — peaks at 110% at 30% through note
+    // Only apply outside attack/release regions
+    if (i >= attackSamples && i < releaseStart) {
+      const swellPoint = numSamples * 0.30;
+      const swellAmp = i < swellPoint
+        ? 1.0 + 0.10 * (i / swellPoint)
+        : 1.10 - 0.10 * ((i - swellPoint) / (numSamples - swellPoint));
+      env *= swellAmp;
     }
 
     // Tremolo — subtle bow pressure variation
     const tremolo = 1 - tremoloDepth * 0.5 + tremoloDepth * 0.5 * Math.sin(2 * Math.PI * tremoloRate * t);
     env *= tremolo;
 
-    // Analog noise floor — violin is clean
-    const noise = (Math.random() * 2 - 1) * 0.004;
+    // Pink noise floor (low-pass approximation: average with previous sample)
+    const rawNoise = (Math.random() * 2 - 1) * 0.004;
+    const noise = (rawNoise + prevNoise) * 0.5;
+    prevNoise = rawNoise;
+
+    // Bow noise burst at onset (first 60ms) — simulates bow hair catching string
+    const bowNoise = i < bowNoiseSamples
+      ? (Math.random() * 2 - 1) * 0.015 * env
+      : 0;
+
+    // Vibrato with delayed onset
+    const vibratoPhase = Math.max(0, t - vibratoOnset);
+    const vibratoEnv = Math.min(1.0, vibratoPhase / vibratoRamp);
+    const vibratoMod = 1 + vibratoDepth * vibratoEnv * Math.sin(2 * Math.PI * vibratoRate * t);
 
     // Accumulate harmonics with vibrato
-    let sample = noise;
+    let sample = noise + bowNoise;
     for (let h = 0; h < harmonics.length; h++) {
       const [mult, weight] = harmonics[h];
       const freq = frequencyHz * mult;
-      const phaseIncrement = (2 * Math.PI * freq / sampleRate) * (1 + vibratoDepth * Math.sin(2 * Math.PI * vibratoRate * t));
+      const phaseIncrement = (2 * Math.PI * freq / sampleRate) * vibratoMod;
       phases[h] += phaseIncrement;
       sample += Math.sin(phases[h]) * weight;
     }
@@ -223,12 +253,13 @@ export interface PlaybackController {
   stop: () => void;
 }
 
-// ─── Legato overlap: 85% — bow never lifts ───────────────────────────────────
-// Each note starts when the previous is only 15% through its duration.
-// scheduledOffsetSec advances by 15% of note duration per note.
-const LEGATO_ADVANCE_RATIO = 0.15;
+// ─── Legato crossfade: 120ms fixed window ────────────────────────────────────
+// Each note plays its full duration. The next note starts CROSSFADE_SEC before
+// the current note ends — at any moment only 2 notes overlap (clean, no pile-up).
+const CROSSFADE_SEC = 0.12;
+const CROSSFADE_MS = 120;
 
-// Play a sequence of prepared notes with maximum legato overlap
+// Play a sequence of prepared notes with violin legato crossfade
 export function playMelodySequence(
   notes: PreparedNote[],
   onNoteIndex: (index: number) => void,
@@ -269,10 +300,10 @@ export function playMelodySequence(
       source.buffer = note.audioBuffer;
 
       const gainNode = ctx.createGain();
+      // 80ms attack
       gainNode.gain.setValueAtTime(0, startTimeSec);
-      // 80ms bow attack
       gainNode.gain.linearRampToValueAtTime(velocity, startTimeSec + 0.08);
-      // sustain through body
+      // hold through body
       gainNode.gain.setValueAtTime(velocity, startTimeSec + durationSec - 0.12);
       // 120ms release
       gainNode.gain.linearRampToValueAtTime(0, startTimeSec + durationSec);
@@ -280,9 +311,9 @@ export function playMelodySequence(
       source.connect(gainNode);
       gainNode.connect(ctx.destination);
 
-      // start with tiny tail past the gain envelope so the ramp completes cleanly
+      // tiny tail so the gain ramp completes cleanly
       source.start(startTimeSec);
-      source.stop(startTimeSec + durationSec + 0.15);
+      source.stop(startTimeSec + durationSec + 0.05);
       sources.push(source);
 
       schedule.push({ startTimeSec, index: i, fired: false });
@@ -293,8 +324,11 @@ export function playMelodySequence(
         durationSec: durationSec.toFixed(3),
       });
 
-      // Advance by only 15% of this note's duration — 85% legato overlap
-      scheduledOffsetSec += durationSec * LEGATO_ADVANCE_RATIO;
+      // Advance: full duration minus crossfade window (clamp for short notes)
+      const advance = durationSec > CROSSFADE_SEC
+        ? durationSec - CROSSFADE_SEC
+        : durationSec * 0.5;
+      scheduledOffsetSec += advance;
     }
 
     // Total wall-clock duration: last note's startTime + its full duration
@@ -370,8 +404,11 @@ export function playMelodySequence(
       }, startMs);
       timeouts.push(t);
 
-      // Advance by 15% of note duration — 85% legato overlap
-      scheduledOffsetMs += capturedDurationMs * LEGATO_ADVANCE_RATIO;
+      // Advance: full duration minus crossfade window (clamp for short notes)
+      const advance = capturedDurationMs > CROSSFADE_MS
+        ? capturedDurationMs - CROSSFADE_MS
+        : capturedDurationMs * 0.5;
+      scheduledOffsetMs += advance;
     }
 
     // Completion: last note's start + its full duration + small buffer
