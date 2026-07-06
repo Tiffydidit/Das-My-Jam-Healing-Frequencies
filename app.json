@@ -34,7 +34,8 @@
       "expo-router",
       "expo-web-browser",
       "expo-secure-store",
-      "expo-audio"
+      "expo-audio",
+      "@react-native-community/datetimepicker"
     ],
     "scheme": "zenmelodies",
     "experiments": {
