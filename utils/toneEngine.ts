@@ -1,5 +1,4 @@
-import { createAudioPlayer, AudioPlayer } from 'expo-audio';
-import * as FileSystem from 'expo-file-system/legacy';
+import { Platform } from 'react-native';
 
 export interface MelodyNote {
   semitone_offset: number;
@@ -12,24 +11,73 @@ export function semitoneToFrequency(baseHz: number, semitoneOffset: number): num
   return baseHz * Math.pow(2, semitoneOffset / 12);
 }
 
-// Generate a sine wave WAV as base64 data URI with bowl-like harmonics
-function generateSineWaveWAV(
+// ─── Shared PCM generator ────────────────────────────────────────────────────
+
+function generatePCMSamples(
   frequencyHz: number,
   durationMs: number,
   velocity: number,
   sampleRate = 22050
-): string {
+): Float32Array<ArrayBuffer> {
   const numSamples = Math.floor((sampleRate * durationMs) / 1000);
+  const samples = new Float32Array(new ArrayBuffer(numSamples * 4));
+  const amplitude = Math.min(velocity, 1.0);
+  const attackSamples = Math.min(numSamples * 0.1, sampleRate * 0.02);
+  const releaseSamples = Math.min(numSamples * 0.25, sampleRate * 0.08);
+
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    let env = 1.0;
+    if (i < attackSamples) {
+      env = i / attackSamples;
+    } else if (i > numSamples - releaseSamples) {
+      env = (numSamples - i) / releaseSamples;
+    }
+
+    // Bowl-like timbre with harmonics
+    samples[i] =
+      (Math.sin(2 * Math.PI * frequencyHz * t) * 0.6 +
+        Math.sin(2 * Math.PI * frequencyHz * 2.756 * t) * 0.25 +
+        Math.sin(2 * Math.PI * frequencyHz * 5.404 * t) * 0.1 +
+        Math.sin(2 * Math.PI * frequencyHz * 8.933 * t) * 0.05) *
+      env *
+      amplitude;
+  }
+  return samples;
+}
+
+// ─── Web Audio API path ───────────────────────────────────────────────────────
+
+let _audioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext {
+  if (!_audioCtx) {
+    const Ctor =
+      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    _audioCtx = new Ctor();
+  }
+  return _audioCtx;
+}
+
+// ─── Native path helpers ──────────────────────────────────────────────────────
+
+async function getNativeModules() {
+  const [FileSystem, { createAudioPlayer }] = await Promise.all([
+    import('expo-file-system/legacy'),
+    import('expo-audio'),
+  ]);
+  return { FileSystem, createAudioPlayer };
+}
+
+function pcmToWavBase64(samples: Float32Array, sampleRate: number): string {
+  const numSamples = samples.length;
   const buffer = new ArrayBuffer(44 + numSamples * 2);
   const view = new DataView(buffer);
 
   const writeString = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
   };
 
-  // WAV header
   writeString(0, 'RIFF');
   view.setUint32(4, 36 + numSamples * 2, true);
   writeString(8, 'WAVE');
@@ -44,89 +92,89 @@ function generateSineWaveWAV(
   writeString(36, 'data');
   view.setUint32(40, numSamples * 2, true);
 
-  const amplitude = Math.min(velocity, 1.0) * 28000;
-  const attackSamples = Math.min(numSamples * 0.1, sampleRate * 0.02);
-  const releaseSamples = Math.min(numSamples * 0.25, sampleRate * 0.08);
-
   for (let i = 0; i < numSamples; i++) {
-    const t = i / sampleRate;
-
-    let env = 1.0;
-    if (i < attackSamples) {
-      env = i / attackSamples;
-    } else if (i > numSamples - releaseSamples) {
-      env = (numSamples - i) / releaseSamples;
-    }
-
-    // Bowl-like timbre with harmonics
-    const sample =
-      (Math.sin(2 * Math.PI * frequencyHz * t) * 0.6 +
-        Math.sin(2 * Math.PI * frequencyHz * 2.756 * t) * 0.25 +
-        Math.sin(2 * Math.PI * frequencyHz * 5.404 * t) * 0.1 +
-        Math.sin(2 * Math.PI * frequencyHz * 8.933 * t) * 0.05) *
-      env *
-      amplitude;
-
-    view.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, Math.round(sample))), true);
+    view.setInt16(
+      44 + i * 2,
+      Math.max(-32767, Math.min(32767, Math.round(samples[i] * 32767))),
+      true
+    );
   }
 
   const bytes = new Uint8Array(buffer);
   let binary = '';
-  const chunkSize = 8192;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
   }
   return btoa(binary);
 }
 
-// Write WAV to a temp file and return the file URI
-async function writeWavToFile(base64Data: string, index: number): Promise<string> {
-  const cacheDir = FileSystem.cacheDirectory;
-  if (!cacheDir) throw new Error('No cache directory available');
-  const filePath = `${cacheDir}note_${index}_${Date.now()}.wav`;
-  await FileSystem.writeAsStringAsync(filePath, base64Data, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
-  return filePath;
-}
+// ─── PreparedNote discriminated union ────────────────────────────────────────
 
-export interface PreparedNote {
-  fileUri: string;
-  duration_ms: number;
-  velocity: number;
-}
+export type PreparedNote =
+  | { platform: 'web'; audioBuffer: AudioBuffer; duration_ms: number; velocity: number }
+  | { platform: 'native'; fileUri: string; duration_ms: number; velocity: number };
 
-// Pre-generate all note WAV files for a melody
+// Pre-generate all note audio for a melody (platform-aware)
 export async function prepareMelodyNotes(
   notes: MelodyNote[],
   baseFrequencyHz: number
 ): Promise<PreparedNote[]> {
-  console.log('[ToneEngine] Preparing melody notes', {
-    noteCount: notes.length,
-    baseFrequencyHz,
-  });
+  console.log('[ToneEngine] Preparing melody notes', { noteCount: notes.length, baseFrequencyHz });
+  const sampleRate = 22050;
 
-  const prepared: PreparedNote[] = [];
-  for (let i = 0; i < notes.length; i++) {
-    const note = notes[i];
-    const freq = semitoneToFrequency(baseFrequencyHz, note.semitone_offset);
-    const base64 = generateSineWaveWAV(freq, note.duration_ms, note.velocity);
-    const fileUri = await writeWavToFile(base64, i);
-    prepared.push({ fileUri, duration_ms: note.duration_ms, velocity: note.velocity });
+  if (Platform.OS === 'web') {
+    const ctx = getAudioContext();
+    const prepared: PreparedNote[] = notes.map((note) => {
+      const freq = semitoneToFrequency(baseFrequencyHz, note.semitone_offset);
+      const samples = generatePCMSamples(freq, note.duration_ms, note.velocity, sampleRate);
+      const audioBuffer = ctx.createBuffer(1, samples.length, sampleRate);
+      audioBuffer.copyToChannel(samples, 0);
+      return {
+        platform: 'web' as const,
+        audioBuffer,
+        duration_ms: note.duration_ms,
+        velocity: note.velocity,
+      };
+    });
+    console.log('[ToneEngine] All notes prepared (web)', { count: prepared.length });
+    return prepared;
+  } else {
+    const { FileSystem } = await getNativeModules();
+    const prepared: PreparedNote[] = [];
+    for (let i = 0; i < notes.length; i++) {
+      const note = notes[i];
+      const freq = semitoneToFrequency(baseFrequencyHz, note.semitone_offset);
+      const samples = generatePCMSamples(freq, note.duration_ms, note.velocity, sampleRate);
+      const base64 = pcmToWavBase64(samples, sampleRate);
+      const cacheDir = FileSystem.cacheDirectory;
+      if (!cacheDir) throw new Error('No cache directory available');
+      const filePath = `${cacheDir}note_${i}_${Date.now()}.wav`;
+      await FileSystem.writeAsStringAsync(filePath, base64, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      prepared.push({
+        platform: 'native' as const,
+        fileUri: filePath,
+        duration_ms: note.duration_ms,
+        velocity: note.velocity,
+      });
+    }
+    console.log('[ToneEngine] All notes prepared (native)', { count: prepared.length });
+    return prepared;
   }
-
-  console.log('[ToneEngine] All notes prepared', { count: prepared.length });
-  return prepared;
 }
 
-// Cleanup temp WAV files
+// Cleanup temp WAV files (native only)
 export async function cleanupNoteFiles(notes: PreparedNote[]): Promise<void> {
+  if (Platform.OS === 'web') return;
+  const { FileSystem } = await getNativeModules();
   for (const note of notes) {
-    try {
-      await FileSystem.deleteAsync(note.fileUri, { idempotent: true });
-    } catch {
-      // ignore cleanup errors
+    if (note.platform === 'native') {
+      try {
+        await FileSystem.deleteAsync(note.fileUri, { idempotent: true });
+      } catch {
+        // ignore cleanup errors
+      }
     }
   }
 }
@@ -145,52 +193,103 @@ export function playMelodySequence(
 
   let stopped = false;
   const timeouts: ReturnType<typeof setTimeout>[] = [];
-  const players: AudioPlayer[] = [];
 
-  let cumulativeMs = 0;
+  if (Platform.OS === 'web') {
+    const ctx = getAudioContext();
+    const sources: AudioBufferSourceNode[] = [];
+    let cumulativeMs = 0;
 
-  for (let i = 0; i < notes.length; i++) {
-    const note = notes[i];
-    const startMs = cumulativeMs;
-    cumulativeMs += note.duration_ms;
+    for (let i = 0; i < notes.length; i++) {
+      const note = notes[i];
+      if (note.platform !== 'web') continue;
+      const startMs = cumulativeMs;
+      cumulativeMs += note.duration_ms;
+      const capturedBuffer = note.audioBuffer;
 
-    const t = setTimeout(() => {
-      if (stopped) return;
-      console.log('[ToneEngine] Playing note', { index: i, fileUri: note.fileUri, duration_ms: note.duration_ms });
-      onNoteIndex(i);
-      try {
-        const player = createAudioPlayer({ uri: note.fileUri });
-        players.push(player);
-        player.play();
-      } catch (err) {
-        console.warn('[ToneEngine] Error playing note', { index: i, err });
-      }
-    }, startMs);
-
-    timeouts.push(t);
-  }
-
-  // Schedule completion
-  const completionTimeout = setTimeout(() => {
-    if (!stopped) {
-      console.log('[ToneEngine] Melody playback complete');
-      onComplete();
+      const t = setTimeout(() => {
+        if (stopped) return;
+        console.log('[ToneEngine] Playing note (web)', { index: i, duration_ms: note.duration_ms });
+        onNoteIndex(i);
+        const source = ctx.createBufferSource();
+        source.buffer = capturedBuffer;
+        source.connect(ctx.destination);
+        source.start();
+        sources.push(source);
+      }, startMs);
+      timeouts.push(t);
     }
-  }, cumulativeMs + 200);
-  timeouts.push(completionTimeout);
 
-  return {
-    stop: () => {
-      console.log('[ToneEngine] Stopping melody playback');
-      stopped = true;
-      timeouts.forEach(clearTimeout);
-      players.forEach((p) => {
+    const completionTimeout = setTimeout(() => {
+      if (!stopped) {
+        console.log('[ToneEngine] Melody playback complete (web)');
+        onComplete();
+      }
+    }, cumulativeMs + 200);
+    timeouts.push(completionTimeout);
+
+    return {
+      stop: () => {
+        console.log('[ToneEngine] Stopping melody playback (web)');
+        stopped = true;
+        timeouts.forEach(clearTimeout);
+        sources.forEach((s) => {
+          try {
+            s.stop();
+          } catch {
+            // ignore
+          }
+        });
+      },
+    };
+  } else {
+    // Native path — dynamic import players
+    const players: { remove: () => void }[] = [];
+    let cumulativeMs = 0;
+
+    for (let i = 0; i < notes.length; i++) {
+      const note = notes[i];
+      if (note.platform !== 'native') continue;
+      const startMs = cumulativeMs;
+      cumulativeMs += note.duration_ms;
+      const capturedUri = note.fileUri;
+
+      const t = setTimeout(async () => {
+        if (stopped) return;
+        console.log('[ToneEngine] Playing note (native)', { index: i, fileUri: capturedUri, duration_ms: note.duration_ms });
+        onNoteIndex(i);
         try {
-          p.remove();
-        } catch {
-          // ignore
+          const { createAudioPlayer } = await import('expo-audio');
+          const player = createAudioPlayer({ uri: capturedUri });
+          players.push(player);
+          player.play();
+        } catch (err) {
+          console.warn('[ToneEngine] Error playing note', { index: i, err });
         }
-      });
-    },
-  };
+      }, startMs);
+      timeouts.push(t);
+    }
+
+    const completionTimeout = setTimeout(() => {
+      if (!stopped) {
+        console.log('[ToneEngine] Melody playback complete (native)');
+        onComplete();
+      }
+    }, cumulativeMs + 200);
+    timeouts.push(completionTimeout);
+
+    return {
+      stop: () => {
+        console.log('[ToneEngine] Stopping melody playback (native)');
+        stopped = true;
+        timeouts.forEach(clearTimeout);
+        players.forEach((p) => {
+          try {
+            p.remove();
+          } catch {
+            // ignore
+          }
+        });
+      },
+    };
+  }
 }
